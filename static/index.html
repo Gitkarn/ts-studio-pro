@@ -15,9 +15,11 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="/static/style.css?v=0.2.0" />
+  <link rel="stylesheet" href="/static/vendor/gridstack.min.css" />
+  <link rel="stylesheet" href="/static/style.css?v=0.3.0" />
   <script defer src="/static/vendor/plotly-2.35.2.min.js"></script>
-  <script defer src="/static/app.js?v=0.2.0"></script>
+  <script defer src="/static/vendor/gridstack-all.js"></script>
+  <script defer src="/static/app.js?v=0.3.0"></script>
 </head>
 <body>
 
@@ -75,6 +77,15 @@
           <button id="btnClearSel" class="link-btn" type="button" disabled>전체 해제</button>
         </h2>
         <div class="sec-body" id="sec-datasets">
+          <div class="target-row">
+            <label class="lbl" for="selTarget">대상 차트</label>
+            <select id="selTarget" class="input sm" title="체크박스는 이 차트에 시리즈를 추가/제거합니다"></select>
+          </div>
+          <input id="globalFilter" class="input" type="search" placeholder="컬럼 필터 · 예: power" autocomplete="off" spellcheck="false" aria-label="모든 데이터셋의 컬럼 필터" />
+          <div class="bulk-row">
+            <span id="matchInfo" class="meta"></span>
+            <button id="btnCheckMatched" class="link-btn" type="button" disabled>일치 항목 모두 체크</button>
+          </div>
           <div id="datasetList" class="ds-list"></div>
         </div>
       </section>
@@ -151,26 +162,32 @@
       </div>
 
       <div class="panels">
-        <!-- 시계열 탐색기 -->
+        <!-- 시계열 탐색기 (차트 대시보드) -->
         <section id="tab-explorer" class="panel" role="tabpanel" aria-labelledby="tabbtn-explorer">
-          <div class="card" id="explorerCard">
-            <div class="card-h">
-              <h3>시계열</h3>
-              <span id="zoomMeta" class="meta" aria-live="polite"></span>
-              <div class="spacer"></div>
-              <button id="btnResetZoom" class="btn" type="button"><span data-icon="reset"></span>전체 구간 보기</button>
+          <div class="dash-bar">
+            <button id="btnAddChart" class="btn btn-primary" type="button"><span data-icon="plus"></span>차트 추가</button>
+            <div class="seg" role="group" aria-label="차트 배치">
+              <span class="seg-lbl">배치</span>
+              <button type="button" data-cols="1">1열</button><button type="button" data-cols="2">2열</button><button type="button" data-cols="3">3열</button>
             </div>
-            <div class="busy-bar" aria-hidden="true"></div>
-            <div id="mainChart" class="chart"></div>
-            <div id="emptyExplorer" class="empty" hidden></div>
+            <div class="seg" role="group" aria-label="차트 높이">
+              <span class="seg-lbl">높이</span>
+              <button type="button" data-h="7">낮게</button><button type="button" data-h="10">보통</button><button type="button" data-h="14">높게</button>
+            </div>
+            <label class="check" title="한 차트를 확대/이동하면 시간축이 같은 다른 차트도 같은 구간으로 맞춥니다"><input id="chkSync" type="checkbox" /> <span>줌 연동</span></label>
+            <div class="spacer"></div>
+            <span class="meta hint-drag">머리를 끌어 이동 · 모서리를 끌어 크기 조절</span>
+            <button id="btnResetZoom" class="btn" type="button"><span data-icon="reset"></span>전체 구간 보기</button>
           </div>
 
+          <div id="chartGrid" class="grid-stack"></div>
+
           <div class="card">
-            <div class="card-h"><h3>요약 통계</h3><span class="meta">현재 보이는 구간 기준 · DuckDB 실시간 집계</span></div>
+            <div class="card-h"><h3>요약 통계</h3><span class="meta">각 차트의 현재 보이는 구간 기준 · DuckDB 실시간 집계</span></div>
             <div class="table-wrap">
               <table class="tbl num">
                 <thead><tr>
-                  <th>시리즈</th><th>행 수</th><th>평균</th><th>표준편차</th><th>최소</th><th>중앙값</th><th>P95</th><th>P99</th><th>최대</th><th>이상치</th>
+                  <th>차트 · 시리즈</th><th>행 수</th><th>평균</th><th>표준편차</th><th>최소</th><th>중앙값</th><th>P95</th><th>P99</th><th>최대</th><th>이상치</th>
                 </tr></thead>
                 <tbody id="statsBody"></tbody>
               </table>
@@ -181,7 +198,7 @@
         <!-- 분포 · 이상치 -->
         <section id="tab-distribution" class="panel" role="tabpanel" aria-labelledby="tabbtn-distribution" hidden>
           <div class="card" id="distCard">
-            <div class="card-h"><h3>분포 (히스토그램)</h3><span class="meta">시리즈마다 별도 축 · 현재 구간 기준</span></div>
+            <div class="card-h"><h3>분포 (히스토그램)</h3><span class="meta">시리즈마다 별도 축 · 현재 구간 기준 · <b class="scope"></b></span></div>
             <div class="busy-bar" aria-hidden="true"></div>
             <div id="histChart" class="chart"></div>
             <div id="emptyDist" class="empty" hidden></div>
@@ -209,7 +226,7 @@
         <!-- 상관관계 -->
         <section id="tab-correlation" class="panel" role="tabpanel" aria-labelledby="tabbtn-correlation" hidden>
           <div class="card" id="corrCard">
-            <div class="card-h"><h3>피어슨 상관계수</h3><span class="meta">서로 다른 파일은 시간축 ASOF JOIN(직전 값 매칭)으로 정렬 · 현재 구간 기준</span></div>
+            <div class="card-h"><h3>피어슨 상관계수</h3><span class="meta">서로 다른 파일은 시간축 ASOF JOIN(직전 값 매칭)으로 정렬 · 현재 구간 기준 · <b class="scope"></b></span></div>
             <div class="busy-bar" aria-hidden="true"></div>
             <div id="corrChart" class="chart"></div>
             <div id="emptyCorr" class="empty" hidden></div>
@@ -220,7 +237,7 @@
         <section id="tab-fft" class="panel" role="tabpanel" aria-labelledby="tabbtn-fft" hidden>
           <div class="card" id="fftCard">
             <div class="card-h">
-              <h3>주파수 스펙트럼</h3>
+              <h3>주파수 스펙트럼</h3><span class="meta"><b class="scope"></b></span>
               <div class="spacer"></div>
               <label class="inline"><span>윈도우</span>
                 <select id="selFftWin" class="input sm"><option value="hann">Hann</option><option value="hamming">Hamming</option><option value="none">없음</option></select>

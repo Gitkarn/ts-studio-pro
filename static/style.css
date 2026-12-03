@@ -144,7 +144,7 @@ svg.i { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-widt
 
 /* ── 레이아웃: 사이드바 | 리사이저 | 본문 ── */
 .shell {
-  display: grid; grid-template-columns: var(--sb-w) 8px minmax(0, 1fr);
+  display: grid; grid-template-rows: minmax(0, 1fr); grid-template-columns: var(--sb-w) 8px minmax(0, 1fr);
   height: calc(100dvh - var(--hdr)); transition: grid-template-columns 0.2s var(--ease);
 }
 .shell.resizing { transition: none; user-select: none; cursor: col-resize; }
@@ -287,3 +287,70 @@ body.is-dragging .drop-overlay { display: grid; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; }
 }
+
+/* ── 대시보드: 툴바 · 차트 패널 (GridStack) ── */
+.dash-bar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.seg { display: inline-flex; align-items: center; border: 1px solid var(--border-strong); border-radius: 6px; overflow: hidden; background: var(--field); }
+.seg-lbl { height: 30px; padding: 0 10px; display: inline-flex; align-items: center; color: var(--text-3); font-size: 12px; border-right: 1px solid var(--border); }
+.seg button { height: 30px; padding: 0 12px; background: none; border: 0; border-right: 1px solid var(--border); color: var(--text-2); }
+.seg button:last-child { border-right: 0; }
+.seg button:hover { background: var(--hover); color: var(--text); }
+.seg button.on { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+
+.grid-stack { margin: 0 -8px; }
+.grid-stack > .grid-stack-item > .grid-stack-item-content { overflow: hidden; }
+.chart-card { height: 100%; display: flex; flex-direction: column; border-radius: 10px; transition: border-color 0.15s, box-shadow 0.15s; }
+.chart-card.active { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.chart-head { flex: none; display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 5px 6px 5px 10px; border-bottom: 1px solid var(--border); cursor: grab; }
+.chart-head:active { cursor: grabbing; }
+.chart-title { width: 9.5rem; flex: none; padding: 3px 6px; background: transparent; border: 1px solid transparent; border-radius: 4px; color: var(--text); font-weight: 650; font-size: 14px; cursor: text; min-width: 0; }
+.chart-title:hover { border-color: var(--border-strong); }
+.chart-title:focus-visible { border-color: var(--accent); outline: none; background: var(--field); }
+.chips { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; overflow-x: auto; scrollbar-width: none; padding: 2px 0; }
+.chip-s { flex: none; display: inline-flex; align-items: center; gap: 6px; padding: 1px 3px 1px 8px; border: 1px solid var(--border-strong); border-radius: 999px; font-size: 12px; color: var(--text-2); white-space: nowrap; }
+.chip-s .sw { background: var(--c); border-color: var(--c); }
+.chip-s .cn small { color: var(--text-3); }
+.chip-s.off { opacity: 0.55; }
+.chip-s.off .cn { text-decoration: line-through; }
+.chip-s button { height: 20px; min-width: 20px; padding: 0 4px; display: inline-grid; place-items: center; background: none; border: 0; border-radius: 10px; color: var(--text-3); font-size: 11px; font-weight: 650; }
+.chip-s button:hover { background: var(--hover); color: var(--text); }
+.chip-s .svg-x svg { width: 12px; height: 12px; }
+.chart-card .btn { height: 28px; padding: 0 10px; font-size: 12px; }
+.chart-card .icon-btn { width: 28px; height: 28px; }
+.chart-body { position: relative; flex: 1; min-height: 0; }
+.plot { position: absolute; inset: 0; }
+.chart-body .empty { position: absolute; inset: 0; padding: 16px; justify-content: center; }
+.chart-card .busy-bar { top: 44px; z-index: 2; }
+.chart-foot { flex: none; min-height: 26px; padding: 3px 12px; border-top: 1px solid var(--border); color: var(--text-3); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* GridStack 리사이즈 핸들 · 자리 표시를 테마색으로 */
+.grid-stack > .grid-stack-item > .ui-resizable-handle { opacity: 0; transition: opacity 0.15s; }
+.grid-stack > .grid-stack-item:hover > .ui-resizable-handle, .grid-stack > .grid-stack-item.ui-resizable-resizing > .ui-resizable-handle { opacity: 1; }
+.grid-stack > .grid-stack-item > .ui-resizable-se { background-image: none; transform: none; width: 16px; height: 16px; border-right: 3px solid var(--accent); border-bottom: 3px solid var(--accent); border-bottom-right-radius: 8px; }
+.grid-stack > .grid-stack-item > .ui-resizable-sw { background-image: none; transform: none; }
+.grid-stack-placeholder > .placeholder-content { background: var(--accent-soft); border: 1px dashed var(--accent); border-radius: 10px; }
+.grid-stack-item.ui-draggable-dragging .chart-card { box-shadow: 0 14px 34px rgb(0 0 0 / 0.38); }
+body.grid-busy { user-select: none; }
+
+/* ── 데이터셋 '표시' 버튼 · 필터 · 대상 차트 ── */
+.vis-btn { flex: none; height: 26px; padding: 0 8px; display: inline-flex; align-items: center; gap: 4px; border: 1px solid var(--border-strong); border-radius: 6px; background: transparent; color: var(--text-3); font-size: 12px; font-weight: 600; transition: background-color 0.15s, color 0.15s, border-color 0.15s; }
+.vis-btn:hover { color: var(--text); border-color: var(--text-3); }
+.vis-btn[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+.vis-btn .eye-off { display: inline-grid; }
+.vis-btn .eye-on { display: none; }
+.vis-btn[aria-pressed="true"] .eye-on { display: inline-grid; }
+.vis-btn[aria-pressed="true"] .eye-off { display: none; }
+.ds.off .ds-name, .ds.off .ds-meta { color: var(--text-3); }
+.ds.no-match { display: none; }
+.ds-bulk { display: flex; gap: 12px; margin: 0 0 4px; }
+.target-row { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.target-row .lbl { margin: 0; white-space: nowrap; }
+.target-row .input { flex: 1; }
+.bulk-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 6px 0 10px; min-height: 22px; }
+.col.other .sw { border-color: var(--c); }
+@media (max-width: 860px) { .hint-drag { display: none; } }
+
+.grip { flex: none; display: inline-grid; place-items: center; width: 18px; height: 28px; color: var(--text-3); cursor: grab; }
+.grip:hover { color: var(--text); }
+.grip svg { width: 14px; height: 14px; }
+.chart-head { padding-left: 6px; }

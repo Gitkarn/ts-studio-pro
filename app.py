@@ -26,7 +26,7 @@ STATIC_DIR.mkdir(parents=True, exist_ok=True)
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 TEMP_DIR.mkdir(parents=True, exist_ok=True)
 
-APP_VERSION = "0.2.0"
+APP_VERSION = "0.3.0"
 app = FastAPI(title="TS Studio Pro — High-Performance Time-Series Engine", version=APP_VERSION)
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
