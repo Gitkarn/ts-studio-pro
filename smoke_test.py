@@ -63,4 +63,12 @@ d = upload("up.tsv", (tmp / "t.tsv").read_bytes())["datasets"][0]
 check(d["columns"] == ["ts", "val", "name"] and d["x_col"] == "ts", "tsv 업로드")
 y = call("POST", "/api/query/timeseries", {"series": [{"dataset_id": d["id"], "column": "val"}]})["series"][0]
 check(y["total_points"] == 60, "tsv 시계열 조회")
+
+# 5. v0.2: 버전, 상관관계 구간 반영, 같은 이름 업로드 시 덮어쓰지 않음
+check(call("GET", "/api/info")["version"].count(".") == 2, "버전 정보")
+c_all = call("POST", "/api/query/correlation", {"series": [{"dataset_id": a["id"], "column": "temp_c"}, {"dataset_id": a["id"], "column": "power_w"}]})["matrix"][0][1]
+c_rng = call("POST", "/api/query/correlation", {"series": [{"dataset_id": a["id"], "column": "temp_c"}, {"dataset_id": a["id"], "column": "power_w"}], "x_min": lo, "x_max": hi})["matrix"][0][1]
+check(c_all != c_rng, f"상관관계가 구간을 반영 (전체 {c_all} vs 구간 {c_rng})")
+d2 = upload("up.tsv", (tmp / "t.tsv").read_bytes())["datasets"][0]
+check(d2["name"] != d["name"] and d2["row_count"] == 60, f"같은 이름 업로드 -> {d2['name']}")
 print("ALL PASS")

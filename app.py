@@ -26,7 +26,8 @@ STATIC_DIR.mkdir(parents=True, exist_ok=True)
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 TEMP_DIR.mkdir(parents=True, exist_ok=True)
 
-app = FastAPI(title="TS Studio Pro — High-Performance Time-Series Engine")
+APP_VERSION = "0.2.0"
+app = FastAPI(title="TS Studio Pro — High-Performance Time-Series Engine", version=APP_VERSION)
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 # DuckDB persistent in-memory connection with Out-of-Core spill support
@@ -162,6 +163,16 @@ def register_dataset_view(display_name: str, file_path: str, fmt: str) -> Dict[s
     return ds_meta
 
 
+def range_sql(x_expr: str, req: Any) -> str:
+    """x_min/x_max 구간 조건 (없으면 항상 참)."""
+    parts = ["TRUE"]
+    if req.x_min is not None:
+        parts.append(f"{x_expr} >= {float(req.x_min)}")
+    if req.x_max is not None:
+        parts.append(f"{x_expr} <= {float(req.x_max)}")
+    return " AND ".join(parts)
+
+
 def safe_float(val: Any) -> Optional[float]:
     if val is None:
         return None
@@ -222,7 +233,12 @@ def serve_index():
     index_path = STATIC_DIR / "index.html"
     if not index_path.exists():
         raise HTTPException(status_code=404, detail="static/index.html 파일이 없습니다.")
-    return FileResponse(str(index_path))
+    return FileResponse(str(index_path), headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/api/info")
+def app_info():
+    return {"version": APP_VERSION}
 
 
 @app.get("/api/datasets")
@@ -270,10 +286,14 @@ async def upload_files(files: List[UploadFile] = File(...)):
             raise HTTPException(status_code=400, detail=f"지원하지 않는 확장자: {fname}")
 
         dest = UPLOAD_DIR / fname
+        n = 1
+        while dest.exists():  # 같은 이름이 이미 연결돼 있을 수 있어 덮어쓰지 않음
+            dest = UPLOAD_DIR / f"{Path(fname).stem}_{n}{Path(fname).suffix}"
+            n += 1
         with dest.open("wb") as buffer:
             shutil.copyfileobj(up.file, buffer)
 
-        meta = register_dataset_view(fname, str(dest), fmt)
+        meta = register_dataset_view(dest.name, str(dest), fmt)
         registered.append(meta)
     return {"datasets": registered}
 
@@ -710,7 +730,8 @@ def query_correlation(req: MultiSeriesRequest):
             yb = f"TRY_CAST({q_ident(specs[j].column)} AS DOUBLE)"
 
             if ds_a["id"] == ds_b["id"]:
-                r_val = con.cursor().execute(f"SELECT CORR({ya}, {yb}) FROM {ds_a['view_name']}").fetchone()[0]
+                xr = range_sql(get_x_expression(ds_a), req)
+                r_val = con.cursor().execute(f"SELECT CORR({ya}, {yb}) FROM {ds_a['view_name']} WHERE {xr}").fetchone()[0]
             else:
                 xa = get_x_expression(ds_a)
                 xb = get_x_expression(ds_b)
@@ -718,11 +739,11 @@ def query_correlation(req: MultiSeriesRequest):
                     f"""
                     WITH a AS (
                         SELECT {xa} AS x, {ya} AS y FROM {ds_a['view_name']}
-                        WHERE {xa} IS NOT NULL AND {ya} IS NOT NULL ORDER BY x
+                        WHERE {xa} IS NOT NULL AND {ya} IS NOT NULL AND {range_sql(xa, req)} ORDER BY x
                     ),
                     b AS (
                         SELECT {xb} AS x, {yb} AS y FROM {ds_b['view_name']}
-                        WHERE {xb} IS NOT NULL AND {yb} IS NOT NULL ORDER BY x
+                        WHERE {xb} IS NOT NULL AND {yb} IS NOT NULL AND {range_sql(xb, req)} ORDER BY x
                     )
                     SELECT CORR(a.y, b.y)
                     FROM a ASOF JOIN b ON a.x >= b.x
