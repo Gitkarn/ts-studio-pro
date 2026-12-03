@@ -1,0 +1,648 @@
+<!DOCTYPE html>
+<html lang="ko" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TS Studio Pro — 대용량 시계열 분석 (DuckDB + FastAPI)</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>tailwind.config = { darkMode: 'class' };</script>
+  <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
+  <style>
+    * { scrollbar-width: thin; scrollbar-color: rgba(148,163,184,0.35) transparent; }
+    .tabular-nums { font-variant-numeric: tabular-nums; }
+  </style>
+</head>
+<body class="bg-slate-950 text-slate-100 font-sans antialiased">
+
+  <!-- Top Navbar -->
+  <header class="sticky top-0 z-30 h-14 border-b border-slate-800 bg-slate-900/95 backdrop-blur px-4 flex items-center justify-between gap-3">
+    <div class="flex items-center gap-2.5">
+      <div class="w-8 h-8 rounded-lg bg-gradient-to-br from-blue-500 to-indigo-600 flex items-center justify-center font-bold text-sm">TS</div>
+      <div>
+        <h1 class="text-sm font-bold leading-tight">TS Studio Pro <span class="text-[11px] font-normal text-blue-400">DuckDB Engine</span></h1>
+        <p class="text-[11px] text-slate-400">수백만~수천만 행 M4 동적 줌 리샘플링</p>
+      </div>
+    </div>
+
+    <div id="statusBadge" class="hidden md:flex items-center gap-2 px-3 py-1 rounded-full bg-slate-800 text-xs text-slate-300 tabular-nums">
+      <span class="w-2 h-2 rounded-full bg-emerald-400"></span>
+      <span id="statusText">엔진 대기 중</span>
+    </div>
+
+    <div class="flex items-center gap-2">
+      <button id="btnSample200k" class="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-xs font-semibold transition">
+        20만 행 × 2 샘플 생성
+      </button>
+    </div>
+  </header>
+
+  <div class="flex min-h-[calc(100vh-3.5rem)]">
+    <!-- Left Sidebar -->
+    <aside class="w-80 xl:w-96 shrink-0 border-r border-slate-800 bg-slate-900 p-4 space-y-5 overflow-y-auto max-h-[calc(100vh-3.5rem)]">
+
+      <!-- 1. Local Path Zero-Copy Registration -->
+      <section class="space-y-2">
+        <h2 class="text-xs font-semibold uppercase tracking-wider text-slate-400">1. 로컬 파일 경로 직접 연결 (권장 · 대용량)</h2>
+        <div class="flex gap-1.5">
+          <input id="inputLocalPath" type="text" placeholder="예: D:/data/sensor_*.parquet"
+            class="flex-1 min-w-0 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-blue-500" />
+          <button id="btnRegisterPath" class="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-semibold shrink-0">연결</button>
+        </div>
+        <p class="text-[11px] text-slate-500">파일 복사 없이 DuckDB가 디스크에서 직접 스캔합니다. 와일드카드(*) 지원.</p>
+      </section>
+
+      <!-- 2. File Upload -->
+      <section class="space-y-2">
+        <h2 class="text-xs font-semibold uppercase tracking-wider text-slate-400">2. 또는 파일 업로드</h2>
+        <label class="block border-2 border-dashed border-slate-700 hover:border-blue-500 rounded-xl p-3 text-center cursor-pointer bg-slate-800/40 text-xs text-slate-300">
+          <input id="inputUpload" type="file" multiple accept=".csv,.tsv,.tab,.parquet,.pq,.txt" class="hidden" />
+          클릭하여 CSV / TSV / Parquet 파일 선택
+        </label>
+      </section>
+
+      <!-- 3. Registered Datasets & Series -->
+      <section class="space-y-2">
+        <h2 class="text-xs font-semibold uppercase tracking-wider text-slate-400">데이터셋 및 시리즈 선택</h2>
+        <div id="datasetList" class="space-y-3 text-xs text-slate-400">등록된 데이터셋이 없습니다.</div>
+      </section>
+
+      <hr class="border-slate-800" />
+
+      <!-- 4. Analysis Options -->
+      <section class="space-y-3 text-xs">
+        <h2 class="text-xs font-semibold uppercase tracking-wider text-slate-400">전처리 & 분석 옵션</h2>
+
+        <div>
+          <label class="block text-slate-300 mb-1">정규화 (SQL 연산)</label>
+          <select id="selNorm" class="w-full rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5">
+            <option value="raw">원본 (Raw)</option>
+            <option value="minmax">Min-Max (0 ~ 1)</option>
+            <option value="zscore">Z-Score 표준화</option>
+          </select>
+        </div>
+
+        <div class="grid grid-cols-2 gap-2">
+          <div>
+            <label class="block text-slate-300 mb-1">스무딩</label>
+            <select id="selSmooth" class="w-full rounded-lg border border-slate-700 bg-slate-800 px-2 py-1.5">
+              <option value="none">없음</option>
+              <option value="sma">SMA</option>
+              <option value="ema">EMA</option>
+            </select>
+          </div>
+          <div>
+            <label class="block text-slate-300 mb-1">윈도우 크기</label>
+            <input id="inpSmoothWin" type="number" min="2" max="500" value="15"
+              class="w-full rounded-lg border border-slate-700 bg-slate-800 px-2 py-1.5" />
+          </div>
+        </div>
+
+        <div class="rounded-xl border border-slate-800 bg-slate-800/40 p-3 space-y-2">
+          <label class="flex items-center gap-2 cursor-pointer font-medium text-slate-200">
+            <input id="chkAnom" type="checkbox" class="rounded text-rose-500" />
+            <span>이상치 SQL 자동 탐지</span>
+          </label>
+          <div class="grid grid-cols-2 gap-2">
+            <select id="selAnomMethod" class="rounded-lg border border-slate-700 bg-slate-800 px-2 py-1">
+              <option value="zscore">Z-Score</option>
+              <option value="iqr">IQR</option>
+            </select>
+            <input id="inpAnomThresh" type="number" step="0.1" min="1.0" max="10.0" value="3.0"
+              class="rounded-lg border border-slate-700 bg-slate-800 px-2 py-1" />
+          </div>
+        </div>
+
+        <div>
+          <label class="block text-slate-300 mb-1">M4 버킷 해상도 (화면당 포인트: 버킷×4)</label>
+          <select id="selBuckets" class="w-full rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5">
+            <option value="500">500 버킷 (최대 2,000 pts · 초고속)</option>
+            <option value="1000" selected>1,000 버킷 (최대 4,000 pts · 권장)</option>
+            <option value="2000">2,000 버킷 (최대 8,000 pts · 고정밀)</option>
+          </select>
+        </div>
+      </section>
+    </aside>
+
+    <!-- Main Workspace -->
+    <main class="flex-1 min-w-0 flex flex-col">
+      <!-- Tabs -->
+      <nav class="border-b border-slate-800 bg-slate-900/90 px-5 py-2 flex items-center gap-2 overflow-x-auto text-xs font-medium">
+        <button data-tab="explorer" class="tab-btn px-3 py-1.5 rounded-lg bg-blue-600/20 text-blue-300">시계열 탐색기</button>
+        <button data-tab="distribution" class="tab-btn px-3 py-1.5 rounded-lg text-slate-400 hover:bg-slate-800">분포 & 이상치</button>
+        <button data-tab="correlation" class="tab-btn px-3 py-1.5 rounded-lg text-slate-400 hover:bg-slate-800">상관관계 (ASOF)</button>
+        <button data-tab="fft" class="tab-btn px-3 py-1.5 rounded-lg text-slate-400 hover:bg-slate-800">주파수 (FFT)</button>
+        <button data-tab="preview" class="tab-btn px-3 py-1.5 rounded-lg text-slate-400 hover:bg-slate-800">데이터 미리보기</button>
+      </nav>
+
+      <div class="p-5 space-y-5 flex-1">
+        <!-- TAB 1: EXPLORER -->
+        <section id="tab-explorer" class="tab-panel space-y-5">
+          <div class="rounded-2xl border border-slate-800 bg-slate-900 overflow-hidden">
+            <div class="px-4 py-2.5 border-b border-slate-800 flex items-center justify-between text-xs">
+              <div class="flex items-center gap-2">
+                <span class="font-semibold">동적 줌 리샘플링 차트</span>
+                <span id="zoomMeta" class="text-slate-400 tabular-nums">줌/패닝 시 해당 구간 원본을 자동 조회합니다</span>
+              </div>
+              <button id="btnResetZoom" class="px-2.5 py-1 rounded-lg border border-slate-700 hover:bg-slate-800">전체 구간 보기</button>
+            </div>
+            <div id="mainChart" class="w-full h-[54vh] min-h-[420px]"></div>
+          </div>
+
+          <!-- Summary Stats -->
+          <div class="rounded-2xl border border-slate-800 bg-slate-900 overflow-hidden">
+            <div class="px-4 py-2.5 border-b border-slate-800 text-xs font-semibold">현재 뷰포트 요약 통계 (DuckDB SQL 실시간 집계)</div>
+            <div class="overflow-x-auto">
+              <table class="w-full text-xs text-left tabular-nums">
+                <thead class="bg-slate-800/60 text-slate-400">
+                  <tr>
+                    <th class="p-2.5">시리즈</th><th class="p-2.5 text-right">전체 행</th>
+                    <th class="p-2.5 text-right">평균</th><th class="p-2.5 text-right">표준편차</th>
+                    <th class="p-2.5 text-right">Min</th><th class="p-2.5 text-right">P50</th>
+                    <th class="p-2.5 text-right">P95</th><th class="p-2.5 text-right">P99</th>
+                    <th class="p-2.5 text-right">Max</th><th class="p-2.5 text-right">이상치</th>
+                  </tr>
+                </thead>
+                <tbody id="statsBody" class="divide-y divide-slate-800"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 2: DISTRIBUTION & ANOMALIES -->
+        <section id="tab-distribution" class="tab-panel hidden space-y-5">
+          <div class="rounded-2xl border border-slate-800 bg-slate-900 p-3">
+            <h3 class="text-xs font-semibold mb-2 px-1">SQL 히스토그램 분포</h3>
+            <div id="histChart" class="w-full h-[360px]"></div>
+          </div>
+          <div class="rounded-2xl border border-slate-800 bg-slate-900 overflow-hidden">
+            <div class="px-4 py-2.5 border-b border-slate-800 text-xs font-semibold">탐지된 상위 이상치 (심각도 순)</div>
+            <div class="max-h-80 overflow-y-auto">
+              <table class="w-full text-xs text-left tabular-nums">
+                <thead class="bg-slate-800/60 text-slate-400 sticky top-0">
+                  <tr><th class="p-2.5">파일</th><th class="p-2.5">컬럼</th><th class="p-2.5">시간 / X</th><th class="p-2.5 text-right">원본값</th><th class="p-2.5 text-right">점수</th></tr>
+                </thead>
+                <tbody id="anomBody" class="divide-y divide-slate-800"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 3: CORRELATION -->
+        <section id="tab-correlation" class="tab-panel hidden">
+          <div class="rounded-2xl border border-slate-800 bg-slate-900 p-3">
+            <h3 class="text-xs font-semibold mb-2 px-1">피어슨 상관계수 히트맵 (다중 파일 ASOF JOIN)</h3>
+            <div id="corrChart" class="w-full h-[460px]"></div>
+          </div>
+        </section>
+
+        <!-- TAB 4: FFT -->
+        <section id="tab-fft" class="tab-panel hidden space-y-4">
+          <div class="rounded-2xl border border-slate-800 bg-slate-900 p-3">
+            <h3 class="text-xs font-semibold mb-2 px-1">FFT 주파수 스펙트럼 (NumPy RFFT)</h3>
+            <div id="fftChart" class="w-full h-[400px]"></div>
+          </div>
+          <div class="rounded-2xl border border-slate-800 bg-slate-900 overflow-hidden">
+            <div class="px-4 py-2.5 border-b border-slate-800 text-xs font-semibold">상위 지배 주기 (Dominant Cycles)</div>
+            <table class="w-full text-xs text-left tabular-nums">
+              <thead class="bg-slate-800/60 text-slate-400">
+                <tr><th class="p-2.5">시리즈</th><th class="p-2.5">샘플링 간격</th><th class="p-2.5">1위 주기</th><th class="p-2.5">2위 주기</th><th class="p-2.5">3위 주기</th></tr>
+              </thead>
+              <tbody id="fftBody" class="divide-y divide-slate-800"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- TAB 5: PREVIEW -->
+        <section id="tab-preview" class="tab-panel hidden">
+          <div class="rounded-2xl border border-slate-800 bg-slate-900 overflow-hidden">
+            <div class="px-4 py-2.5 border-b border-slate-800 flex items-center justify-between text-xs">
+              <select id="selPreviewDs" class="rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1"></select>
+              <div class="flex items-center gap-2">
+                <button id="btnPrevPage" class="px-2.5 py-1 rounded border border-slate-700 hover:bg-slate-800">이전</button>
+                <span id="pageLabel" class="tabular-nums">1</span>
+                <button id="btnNextPage" class="px-2.5 py-1 rounded border border-slate-700 hover:bg-slate-800">다음</button>
+              </div>
+            </div>
+            <div class="overflow-x-auto max-h-[60vh]">
+              <table class="w-full text-xs text-left tabular-nums">
+                <thead id="previewHead" class="bg-slate-800/70 sticky top-0"></thead>
+                <tbody id="previewBody" class="divide-y divide-slate-800"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <script>
+    const COLORS = ['#3b82f6', '#10b981', '#f59e0b', '#ec4899', '#8b5cf6', '#06b6d4', '#f97316', '#84cc16'];
+    const state = {
+      datasets: [],
+      selected: {},      // key: `${dsId}::${col}` -> { dataset_id, column, color, yAxis }
+      activeTab: 'explorer',
+      xMin: null,
+      xMax: null,
+      lastAnomalies: [],
+      previewPage: 1,
+      colorIdx: 0,
+      isRelayoutFetching: false
+    };
+
+    const fmtNum = (v) => (v === null || v === undefined || !Number.isFinite(v)) ? '-' : Number(v.toFixed(3)).toLocaleString('ko-KR');
+    const fmtX = (v, type) => type === 'datetime' ? new Date(v).toISOString().replace('T', ' ').slice(0, 19) : String(v);
+    const fmtDur = (sec, isTime) => !isTime ? `${sec.toFixed(1)} samples` : (sec < 60 ? `${sec.toFixed(1)}s` : sec < 3600 ? `${(sec/60).toFixed(1)}m` : `${(sec/3600).toFixed(2)}h`);
+
+    async function api(url, opts = {}) {
+      const res = await fetch(url, opts);
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'API 요청 실패');
+      return data;
+    }
+
+    function getActiveSpecs() {
+      return Object.values(state.selected).map(s => ({ dataset_id: s.dataset_id, column: s.column }));
+    }
+
+    async function refreshDatasets() {
+      const { datasets } = await api('/api/datasets');
+      state.datasets = datasets;
+      renderSidebarDatasets();
+      updateStatus();
+    }
+
+    function updateStatus() {
+      const totalRows = state.datasets.reduce((a, d) => a + d.row_count, 0);
+      document.getElementById('statusText').textContent =
+        `데이터셋 ${state.datasets.length}개 · 총 ${totalRows.toLocaleString()}행 · 활성 ${Object.keys(state.selected).length}개`;
+    }
+
+    function renderSidebarDatasets() {
+      const el = document.getElementById('datasetList');
+      if (state.datasets.length === 0) {
+        el.innerHTML = `<div class="p-3 rounded-xl border border-slate-800 text-center text-slate-500">등록된 파일이 없습니다.</div>`;
+        return;
+      }
+      el.innerHTML = state.datasets.map(ds => `
+        <div class="rounded-xl border border-slate-800 bg-slate-800/40 p-2.5 space-y-2">
+          <div class="flex items-start justify-between gap-2">
+            <div class="min-w-0">
+              <div class="font-semibold text-slate-100 truncate" title="${ds.name}">
+                <span class="px-1.5 py-0.5 mr-1 rounded text-[10px] ${ds.format === 'PARQUET' ? 'bg-purple-500/20 text-purple-300' : 'bg-blue-500/20 text-blue-300'}">${ds.format}</span>
+                ${ds.name}
+              </div>
+              <div class="text-[11px] text-slate-400 tabular-nums mt-0.5">${ds.row_count.toLocaleString()}행 · X축: ${ds.x_col}</div>
+            </div>
+            <button class="btn-del-ds text-slate-500 hover:text-rose-400 text-xs" data-id="${ds.id}">삭제</button>
+          </div>
+          <div class="space-y-1 max-h-40 overflow-y-auto">
+            ${ds.numeric_cols.map(col => {
+              const key = `${ds.id}::${col}`;
+              const sel = state.selected[key];
+              return `
+                <div class="flex items-center justify-between gap-1 px-1.5 py-0.5 rounded hover:bg-slate-800">
+                  <label class="flex items-center gap-2 cursor-pointer truncate flex-1">
+                    <input type="checkbox" class="chk-series rounded" data-ds="${ds.id}" data-col="${col}" ${sel ? 'checked' : ''} />
+                    <span class="truncate ${sel ? 'text-white font-medium' : 'text-slate-400'}">${col}</span>
+                  </label>
+                  ${sel ? `<button class="btn-yaxis px-1.5 py-0.5 rounded text-[10px] border border-slate-600" data-key="${key}">${sel.yAxis.toUpperCase()}</button>` : ''}
+                </div>
+              `;
+            }).join('')}
+          </div>
+        </div>
+      `).join('');
+
+      document.querySelectorAll('.chk-series').forEach(cb => {
+        cb.addEventListener('change', (e) => {
+          const dsId = e.target.dataset.ds, col = e.target.dataset.col;
+          const key = `${dsId}::${col}`;
+          if (e.target.checked) {
+            state.selected[key] = { dataset_id: dsId, column: col, color: COLORS[state.colorIdx++ % COLORS.length], yAxis: 'y1' };
+          } else {
+            delete state.selected[key];
+          }
+          renderSidebarDatasets();
+          updateStatus();
+          renderActiveTab();
+        });
+      });
+
+      document.querySelectorAll('.btn-yaxis').forEach(btn => {
+        btn.addEventListener('click', (e) => {
+          const s = state.selected[e.target.dataset.key];
+          if (s) s.yAxis = s.yAxis === 'y1' ? 'y2' : 'y1';
+          renderSidebarDatasets();
+          renderActiveTab();
+        });
+      });
+
+      document.querySelectorAll('.btn-del-ds').forEach(btn => {
+        btn.addEventListener('click', async (e) => {
+          const id = e.target.dataset.id;
+          await api(`/api/datasets/${id}`, { method: 'DELETE' });
+          Object.keys(state.selected).forEach(k => { if (k.startsWith(id + '::')) delete state.selected[k]; });
+          await refreshDatasets();
+          renderActiveTab();
+        });
+      });
+    }
+
+    async function renderExplorer() {
+      const specs = getActiveSpecs();
+      const chartDiv = document.getElementById('mainChart');
+      const statsBody = document.getElementById('statsBody');
+
+      if (specs.length === 0) {
+        Plotly.purge(chartDiv);
+        statsBody.innerHTML = `<tr><td colspan="10" class="p-6 text-center text-slate-500">왼쪽에서 시각화할 시리즈를 선택해 주세요.</td></tr>`;
+        return;
+      }
+
+      const t0 = performance.now();
+      const payload = {
+        series: specs,
+        x_min: state.xMin,
+        x_max: state.xMax,
+        max_buckets: Number(document.getElementById('selBuckets').value),
+        normalization: document.getElementById('selNorm').value,
+        smoothing: document.getElementById('selSmooth').value,
+        smoothing_window: Number(document.getElementById('inpSmoothWin').value),
+        anomaly_enabled: document.getElementById('chkAnom').checked,
+        anomaly_method: document.getElementById('selAnomMethod').value,
+        anomaly_threshold: Number(document.getElementById('inpAnomThresh').value)
+      };
+
+      const data = await api('/api/query/timeseries', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const elapsed = Math.round(performance.now() - t0);
+      state.lastAnomalies = data.top_anomalies || [];
+
+      const traces = [];
+      let hasY2 = false;
+      let totalOrigin = 0, totalDrawn = 0;
+
+      data.series.forEach(s => {
+        const cfg = state.selected[`${s.dataset_id}::${s.column}`];
+        const color = cfg ? cfg.color : '#3b82f6';
+        const yAxis = cfg && cfg.yAxis === 'y2' ? 'y2' : 'y';
+        if (yAxis === 'y2') hasY2 = true;
+
+        totalOrigin += s.total_points;
+        totalDrawn += s.returned_points;
+
+        const xVals = s.x_type === 'datetime' ? s.x.map(ms => new Date(ms)) : s.x;
+        traces.push({
+          type: 'scattergl',
+          mode: 'lines',
+          name: `${s.dataset_name} · ${s.column}${yAxis === 'y2' ? ' [Y2]' : ''}`,
+          x: xVals,
+          y: s.y,
+          yaxis: yAxis,
+          line: { color, width: 1.6 }
+        });
+
+        if (s.anomalies_x && s.anomalies_x.length > 0) {
+          traces.push({
+            type: 'scattergl',
+            mode: 'markers',
+            name: `${s.column} 이상치 (${s.anomaly_total})`,
+            x: s.x_type === 'datetime' ? s.anomalies_x.map(ms => new Date(ms)) : s.anomalies_x,
+            y: s.anomalies_y,
+            yaxis: yAxis,
+            marker: { color: '#f43f5e', size: 7, line: { color: '#fff', width: 1 } }
+          });
+        }
+      });
+
+      document.getElementById('zoomMeta').textContent =
+        `조회 완료 (${elapsed}ms) · 원본 ${totalOrigin.toLocaleString()} pts → M4 렌더링 ${totalDrawn.toLocaleString()} pts`;
+
+      const layout = {
+        paper_bgcolor: 'rgba(0,0,0,0)',
+        plot_bgcolor: '#0f172a',
+        font: { color: '#cbd5e1', size: 12 },
+        hovermode: 'x unified',
+        margin: { l: 55, r: hasY2 ? 55 : 20, t: 35, b: 40 },
+        legend: { orientation: 'h', y: 1.08 },
+        xaxis: { gridcolor: 'rgba(148,163,184,0.12)' },
+        yaxis: { gridcolor: 'rgba(148,163,184,0.12)', title: 'Y1' },
+        ...(hasY2 ? { yaxis2: { overlaying: 'y', side: 'right', showgrid: false, title: 'Y2' } } : {})
+      };
+
+      state.isRelayoutFetching = true;
+      await Plotly.react(chartDiv, traces, layout, { responsive: true, displaylogo: false });
+      state.isRelayoutFetching = false;
+
+      // Hook dynamic zoom relayout event once
+      if (!chartDiv._zoomBound) {
+        chartDiv._zoomBound = true;
+        let zoomTimer = null;
+        chartDiv.on('plotly_relayout', (ev) => {
+          if (state.isRelayoutFetching) return;
+          if (ev['xaxis.autorange']) {
+            state.xMin = null; state.xMax = null;
+          } else if (ev['xaxis.range[0]'] !== undefined && ev['xaxis.range[1]'] !== undefined) {
+            const parseBound = (v) => typeof v === 'number' ? v : Date.parse(String(v).replace(' ', 'T'));
+            const a = parseBound(ev['xaxis.range[0]']), b = parseBound(ev['xaxis.range[1]']);
+            if (Number.isFinite(a) && Number.isFinite(b)) { state.xMin = a; state.xMax = b; }
+          } else {
+            return;
+          }
+          clearTimeout(zoomTimer);
+          zoomTimer = setTimeout(() => renderExplorer(), 140);
+        });
+      }
+
+      // Render Summary Stats Table
+      statsBody.innerHTML = data.series.map(s => {
+        const st = s.stats;
+        if (!st) return '';
+        return `
+          <tr class="hover:bg-slate-800/40">
+            <td class="p-2.5 font-medium text-slate-200">${s.dataset_name} · ${s.column}</td>
+            <td class="p-2.5 text-right">${st.count.toLocaleString()}</td>
+            <td class="p-2.5 text-right">${fmtNum(st.mean)}</td>
+            <td class="p-2.5 text-right">${fmtNum(st.std)}</td>
+            <td class="p-2.5 text-right">${fmtNum(st.min)}</td>
+            <td class="p-2.5 text-right">${fmtNum(st.p50)}</td>
+            <td class="p-2.5 text-right">${fmtNum(st.p95)}</td>
+            <td class="p-2.5 text-right">${fmtNum(st.p99)}</td>
+            <td class="p-2.5 text-right">${fmtNum(st.max)}</td>
+            <td class="p-2.5 text-right text-rose-400 font-semibold">${st.anomalies}</td>
+          </tr>
+        `;
+      }).join('');
+    }
+
+    async function renderDistribution() {
+      const specs = getActiveSpecs();
+      if (!specs.length) return;
+      const { distributions } = await api('/api/query/distribution', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ series: specs, x_min: state.xMin, x_max: state.xMax, bins: 50 })
+      });
+      const traces = distributions.map((d, i) => ({
+        type: 'bar', name: d.label, x: d.centers, y: d.counts, opacity: 0.65,
+        marker: { color: COLORS[i % COLORS.length] }
+      }));
+      Plotly.react('histChart', traces, {
+        paper_bgcolor: 'rgba(0,0,0,0)', plot_bgcolor: '#0f172a', font: { color: '#cbd5e1' },
+        barmode: 'overlay', margin: { l: 50, r: 20, t: 20, b: 40 }
+      }, { responsive: true });
+
+      document.getElementById('anomBody').innerHTML = state.lastAnomalies.length
+        ? state.lastAnomalies.map(a => `
+            <tr>
+              <td class="p-2.5">${a.dataset_name}</td><td class="p-2.5 font-medium">${a.column}</td>
+              <td class="p-2.5 font-mono text-[11px]">${fmtX(a.x, a.x_type)}</td>
+              <td class="p-2.5 text-right">${fmtNum(a.raw_val)}</td>
+              <td class="p-2.5 text-right text-rose-400 font-semibold">${a.score}</td>
+            </tr>`).join('')
+        : `<tr><td colspan="5" class="p-6 text-center text-slate-500">이상치 탐지를 켜고 시계열 차트를 조회해 주세요.</td></tr>`;
+    }
+
+    async function renderCorrelation() {
+      const specs = getActiveSpecs();
+      if (specs.length < 2) {
+        Plotly.purge('corrChart');
+        return;
+      }
+      const { labels, matrix } = await api('/api/query/correlation', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ series: specs })
+      });
+      Plotly.react('corrChart', [{
+        type: 'heatmap', z: matrix, x: labels, y: labels, zmin: -1, zmax: 1,
+        colorscale: 'RdBu', reversescale: true, text: matrix.map(r => r.map(v => v.toFixed(2))),
+        texttemplate: '%{text}'
+      }], {
+        paper_bgcolor: 'rgba(0,0,0,0)', plot_bgcolor: '#0f172a', font: { color: '#cbd5e1' },
+        margin: { l: 130, r: 20, t: 20, b: 100 }, yaxis: { autorange: 'reversed' }
+      }, { responsive: true });
+    }
+
+    async function renderFFT() {
+      const specs = getActiveSpecs();
+      if (!specs.length) return;
+      const { spectra } = await api('/api/query/fft', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ series: specs, x_min: state.xMin, x_max: state.xMax })
+      });
+      const traces = spectra.map((s, i) => ({
+        type: 'scatter', mode: 'lines', name: s.label, x: s.freqs, y: s.mags,
+        line: { color: COLORS[i % COLORS.length], width: 1.6 }
+      }));
+      Plotly.react('fftChart', traces, {
+        paper_bgcolor: 'rgba(0,0,0,0)', plot_bgcolor: '#0f172a', font: { color: '#cbd5e1' },
+        margin: { l: 55, r: 20, t: 25, b: 45 },
+        xaxis: { title: spectra[0]?.unit || 'Frequency', gridcolor: 'rgba(148,163,184,0.12)' },
+        yaxis: { title: 'Magnitude', gridcolor: 'rgba(148,163,184,0.12)' }
+      }, { responsive: true });
+
+      document.getElementById('fftBody').innerHTML = spectra.map(s => `
+        <tr>
+          <td class="p-2.5 font-medium">${s.label}</td>
+          <td class="p-2.5">${fmtDur(s.dt_sec, s.is_time)}</td>
+          ${[0,1,2].map(idx => {
+            const p = s.top_peaks[idx];
+            return `<td class="p-2.5">${p ? `${fmtDur(p.period_sec, s.is_time)} (${p.freq} ${s.unit})` : '-'}</td>`;
+          }).join('')}
+        </tr>
+      `).join('');
+    }
+
+    async function renderPreview() {
+      const sel = document.getElementById('selPreviewDs');
+      if (!state.datasets.length) return;
+      if (!sel.value || !state.datasets.some(d => d.id === sel.value)) {
+        sel.innerHTML = state.datasets.map(d => `<option value="${d.id}">${d.name} (${d.row_count.toLocaleString()}행)</option>`).join('');
+      }
+      const data = await api(`/api/datasets/${sel.value}/preview?page=${state.previewPage}&page_size=50`);
+      document.getElementById('pageLabel').textContent = `Page ${data.page} / ${Math.ceil(data.total_rows / data.page_size).toLocaleString()}`;
+      document.getElementById('previewHead').innerHTML = `<tr>${data.columns.map(c => `<th class="p-2.5 whitespace-nowrap">${c}</th>`).join('')}</tr>`;
+      document.getElementById('previewBody').innerHTML = data.rows.map(r => `<tr>${r.map(v => `<td class="p-2 whitespace-nowrap">${v}</td>`).join('')}</tr>`).join('');
+    }
+
+    function renderActiveTab() {
+      document.querySelectorAll('.tab-panel').forEach(p => p.classList.add('hidden'));
+      document.getElementById(`tab-${state.activeTab}`).classList.remove('hidden');
+      if (state.activeTab === 'explorer') renderExplorer();
+      else if (state.activeTab === 'distribution') renderDistribution();
+      else if (state.activeTab === 'correlation') renderCorrelation();
+      else if (state.activeTab === 'fft') renderFFT();
+      else if (state.activeTab === 'preview') renderPreview();
+    }
+
+    // Event Bindings
+    document.querySelectorAll('.tab-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        state.activeTab = btn.dataset.tab;
+        document.querySelectorAll('.tab-btn').forEach(b => {
+          b.className = b.dataset.tab === state.activeTab
+            ? 'tab-btn px-3 py-1.5 rounded-lg bg-blue-600/20 text-blue-300'
+            : 'tab-btn px-3 py-1.5 rounded-lg text-slate-400 hover:bg-slate-800';
+        });
+        renderActiveTab();
+      });
+    });
+
+    document.getElementById('btnRegisterPath').addEventListener('click', async () => {
+      try {
+        const path = document.getElementById('inputLocalPath').value;
+        await api('/api/datasets/register-path', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ path })
+        });
+        document.getElementById('inputLocalPath').value = '';
+        await refreshDatasets();
+      } catch (e) { alert(e.message); }
+    });
+
+    document.getElementById('inputUpload').addEventListener('change', async (e) => {
+      const fd = new FormData();
+      for (const f of e.target.files) fd.append('files', f);
+      try {
+        await api('/api/datasets/upload', { method: 'POST', body: fd });
+        await refreshDatasets();
+      } catch (err) { alert(err.message); }
+      e.target.value = '';
+    });
+
+    document.getElementById('btnSample200k').addEventListener('click', async () => {
+      try {
+        document.getElementById('statusText').textContent = '20만 행 Parquet 샘플 2개 생성 중...';
+        const { datasets } = await api('/api/datasets/sample?rows=200000', { method: 'POST' });
+        await refreshDatasets();
+        // Auto-select temp_c from both files & power_w on Y2
+        const [a, b] = datasets;
+        state.selected[`${a.id}::temp_c`] = { dataset_id: a.id, column: 'temp_c', color: '#3b82f6', yAxis: 'y1' };
+        state.selected[`${b.id}::temp_c`] = { dataset_id: b.id, column: 'temp_c', color: '#10b981', yAxis: 'y1' };
+        state.selected[`${a.id}::power_w`] = { dataset_id: a.id, column: 'power_w', color: '#f59e0b', yAxis: 'y2' };
+        document.getElementById('chkAnom').checked = true;
+        renderSidebarDatasets();
+        updateStatus();
+        renderActiveTab();
+      } catch (err) { alert(err.message); }
+    });
+
+    ['selNorm', 'selSmooth', 'inpSmoothWin', 'chkAnom', 'selAnomMethod', 'inpAnomThresh', 'selBuckets'].forEach(id => {
+      document.getElementById(id).addEventListener('change', () => renderActiveTab());
+    });
+
+    document.getElementById('btnResetZoom').addEventListener('click', () => {
+      state.xMin = null; state.xMax = null;
+      renderExplorer();
+    });
+
+    document.getElementById('selPreviewDs').addEventListener('change', () => { state.previewPage = 1; renderPreview(); });
+    document.getElementById('btnPrevPage').addEventListener('click', () => { if (state.previewPage > 1) { state.previewPage--; renderPreview(); } });
+    document.getElementById('btnNextPage').addEventListener('click', () => { state.previewPage++; renderPreview(); });
+
+    refreshDatasets();
+  </script>
+</body>
+</html>

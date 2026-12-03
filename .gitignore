@@ -1,0 +1,8 @@
+.venv/
+__pycache__/
+data_uploads/
+.env
+.omc/
+*:Zone.Identifier
+# 사내 이메일 등이 포함된 원본 가이드 문서: 공개 전 확인 후 직접 추가
+docs/
