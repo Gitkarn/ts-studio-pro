@@ -2,6 +2,8 @@
 import json
 import sys
 import tempfile
+import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
@@ -71,4 +73,65 @@ c_rng = call("POST", "/api/query/correlation", {"series": [{"dataset_id": a["id"
 check(c_all != c_rng, f"상관관계가 구간을 반영 (전체 {c_all} vs 구간 {c_rng})")
 d2 = upload("up.tsv", (tmp / "t.tsv").read_bytes())["datasets"][0]
 check(d2["name"] != d["name"] and d2["row_count"] == 60, f"같은 이름 업로드 -> {d2['name']}")
+
+# 6. v0.4: 마커 + 시간 맞춤(warp) + 이동/배율
+def workload_csv(path, start_day, marks, n=40):
+    lines = ["ts,val,note"]
+    for i in range(n):
+        lines.append(f"2026-0{start_day}-01 00:00:{i:02d},{i},{marks.get(i, '')}")
+    path.write_text("\n".join(lines) + "\n")
+
+workload_csv(tmp / "wa.csv", 1, {0: "w1_start", 5: "w1_end", 10: "w2_start", 15: "w2_end"})
+workload_csv(tmp / "wb.csv", 2, {0: "w1_start", 6: "w1_end", 11: "w2_start", 17: "w2_end"})
+wa = call("POST", "/api/datasets/register-path", {"path": str(tmp / "wa.csv")})["dataset"]
+wb = call("POST", "/api/datasets/register-path", {"path": str(tmp / "wb.csv")})["dataset"]
+mc = call("GET", f"/api/datasets/{wa['id']}/marker-columns")["columns"]
+check(mc and mc[0]["column"] == "note" and mc[0]["count"] == 4 and mc[0]["likely"], f"마커 컬럼 감지 {mc}")
+ma = call("GET", f"/api/datasets/{wa['id']}/markers?column=note")["markers"]
+mb = call("GET", f"/api/datasets/{wb['id']}/markers?column=note")["markers"]
+check([m["label"] for m in ma] == ["w1_start", "w1_end", "w2_start", "w2_end"], "마커 목록(라벨 순서)")
+anchors = [{"src": mb[0]["x"], "dst": ma[0]["x"], "keep": False}, {"src": mb[1]["x"], "dst": ma[1]["x"], "keep": True},
+           {"src": mb[2]["x"], "dst": ma[2]["x"], "keep": False}, {"src": mb[3]["x"], "dst": ma[3]["x"], "keep": False}]
+r = call("POST", "/api/query/timeseries", {"series": [{"dataset_id": wb["id"], "column": "val", "warp": anchors}], "marker_columns": {wb["id"]: "note"}})["series"][0]
+check(r["markers"]["x"] == [m["x"] for m in ma], "B의 마커가 A의 마커 위치로 정렬됨 (5초 구간으로 축소, 쉬는 구간 유지)")
+check(r["x"] == sorted(r["x"]) and r["total_points"] == 40, "정렬된 X는 단조 증가")
+r_in = call("POST", "/api/query/timeseries", {"series": [{"dataset_id": wb["id"], "column": "val", "warp": anchors}], "x_min": ma[0]["x"], "x_max": ma[1]["x"]})["series"][0]
+check(r_in["total_points"] == 7 and r_in["x"][-1] == ma[1]["x"], f"정렬된 시간축의 확대 구간 조회 ({r_in['total_points']}pts)")
+two = call("POST", "/api/query/timeseries", {"series": [{"dataset_id": wb["id"], "column": "val", "warp": anchors}, {"dataset_id": wb["id"], "column": "val", "warp": anchors}], "marker_columns": {wb["id"]: "note"}})["series"]
+check(two[0]["markers"] and two[1]["markers"] is None, "같은 데이터셋·같은 변환이면 마커는 한 번만")
+base = call("POST", "/api/query/timeseries", {"series": [{"dataset_id": wa["id"], "column": "val"}]})["series"][0]
+mv = call("POST", "/api/query/timeseries", {"series": [{"dataset_id": wa["id"], "column": "val", "xshift": 60000, "yscale": 2, "yoffset": 1}]})["series"][0]
+check(mv["x"][0] == base["x"][0] + 60000 and mv["y"][3] == base["y"][3] * 2 + 1, "xshift / yscale / yoffset")
+sc = call("POST", "/api/query/timeseries", {"series": [{"dataset_id": wa["id"], "column": "val", "xscale": 2}]})["series"][0]
+check(sc["x"][0] == base["x"][0] and sc["x"][-1] - sc["x"][0] == 2 * (base["x"][-1] - base["x"][0]), "xscale은 데이터셋 시작을 기준으로 늘임")
+try:
+    call("POST", "/api/query/timeseries", {"series": [{"dataset_id": wa["id"], "column": "val", "xscale": 0}]}); check(False, "xscale=0 거부")
+except urllib.error.HTTPError as e:
+    check(e.code == 422, "xscale=0 거부(422)")
+c1 = call("POST", "/api/query/correlation", {"series": [{"dataset_id": wa["id"], "column": "val"}, {"dataset_id": wb["id"], "column": "val", "warp": anchors}]})
+check(c1["matrix"][0][1] is not None, "상관관계가 변환된 시간축을 사용")
+
+# 7. 파생 컬럼
+d = call("POST", f"/api/datasets/{wa['id']}/derived", {"name": "val2", "kind": "expr", "expr": "val * 2 + 1"})["dataset"]
+check("val2" in d["columns"] and "val2" in d["numeric_cols"], "수식 파생 컬럼")
+call("POST", f"/api/datasets/{wa['id']}/derived", {"name": "val_ma", "kind": "ma", "a": "val", "window": 5})
+call("POST", f"/api/datasets/{wa['id']}/derived", {"name": "val_d", "kind": "delta", "a": "val"})
+y = call("POST", "/api/query/timeseries", {"series": [{"dataset_id": wa["id"], "column": c} for c in ("val2", "val_ma", "val_d")]})["series"]
+check(y[0]["y"][3] == 7 and abs(y[1]["y"][4] - 2.0) < 1e-9 and y[2]["y"][5] == 1, "ma/delta/expr 값이 맞음")
+for bad in ({"name": "x1", "kind": "expr", "expr": "read_csv('/etc/passwd')"}, {"name": "x1", "kind": "expr", "expr": "val; DROP VIEW v_x"}, {"name": "val", "kind": "diff", "a": "val", "b": "val"}):
+    try:
+        call("POST", f"/api/datasets/{wa['id']}/derived", bad); check(False, f"거부되어야 함 {bad['kind']}")
+    except urllib.error.HTTPError as e:
+        check(e.code == 400, f"위험/중복 수식 거부 ({bad['name']})")
+check(len(call("GET", "/api/datasets")["datasets"]) >= 1 and call("DELETE", f"/api/datasets/{wa['id']}/derived/val_ma") is not None, "파생 컬럼 삭제")
+
+# 8. 내보내기 / 파일 탐색 / Parquet 변환
+req = urllib.request.Request(BASE + "/api/export/csv", data=json.dumps({"series": [{"dataset_id": wb["id"], "column": "val", "warp": anchors}]}).encode(), headers={"Content-Type": "application/json"}, method="POST")
+txt = urllib.request.urlopen(req).read().decode().splitlines()
+check(txt[0] == "dataset,series,x,value" and len(txt) == 41, f"CSV 내보내기 {len(txt) - 1}행")
+fs = call("GET", "/api/fs/list?path=" + urllib.parse.quote(str(tmp)))
+check({e["name"] for e in fs["entries"]} >= {"wa.csv", "wb.csv", "t.csv", "t.tsv"} and fs["parent"], "폴더 탐색")
+conv = call("POST", f"/api/datasets/{wa['id']}/to-parquet")
+check(conv["replaced"] == wa["id"] and conv["dataset"]["format"] == "PARQUET" and "val2" in conv["dataset"]["columns"] and conv["dataset"]["row_count"] == 40, "CSV -> Parquet 변환(파생 컬럼 유지)")
+check(all(d["id"] != wa["id"] for d in call("GET", "/api/datasets")["datasets"]), "원본 CSV 데이터셋은 목록에서 교체됨")
 print("ALL PASS")

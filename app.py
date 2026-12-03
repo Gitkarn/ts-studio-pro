@@ -1,5 +1,7 @@
 import glob
 import math
+import uuid
+from bisect import bisect_right
 import os
 import re
 import shutil
@@ -11,6 +13,7 @@ import duckdb
 import numpy as np
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
+from starlette.background import BackgroundTask
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -26,7 +29,7 @@ STATIC_DIR.mkdir(parents=True, exist_ok=True)
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 TEMP_DIR.mkdir(parents=True, exist_ok=True)
 
-APP_VERSION = "0.3.0"
+APP_VERSION = "0.4.0"
 app = FastAPI(title="TS Studio Pro — High-Performance Time-Series Engine", version=APP_VERSION)
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
@@ -39,6 +42,7 @@ con.execute(f"SET threads={max(2, os.cpu_count() or 4)}")
 # Registry of loaded datasets (metadata only — data remains on disk!)
 DATASETS: Dict[str, Dict[str, Any]] = {}
 DATASET_COUNTER = 0
+INTERNAL: Dict[str, Dict[str, Any]] = {}   # 데이터셋별 비공개 상태: reader_sql, 파생 컬럼 SQL, 캐시
 
 NUMERIC_TYPE_PREFIXES = (
     "TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT",
@@ -90,26 +94,25 @@ def get_x_expression(ds: Dict[str, Any]) -> str:
     return f"TRY_CAST({col_q} AS DOUBLE)"
 
 
-def register_dataset_view(display_name: str, file_path: str, fmt: str) -> Dict[str, Any]:
-    global DATASET_COUNTER
-    DATASET_COUNTER += 1
-    ds_id = f"ds_{DATASET_COUNTER}"
-    view_name = f"v_{ds_id}"
-    norm_path = normalize_duckdb_path(file_path)
-
-    # Create a zero-copy view with a stable 0-based __row_idx column
-    if fmt == "PARQUET":
-        reader_sql = f"read_parquet({q_str(norm_path)}, union_by_name=true)"
+def build_views(ds: Dict[str, Any]) -> None:
+    """reader → 파생 컬럼 층 → (X가 인덱스일 때만) 행 번호. row_number() OVER ()는 전체 파일을 물리화하므로 필요할 때만 만든다."""
+    vid, meta, cur = ds["id"], INTERNAL[ds["id"]], con.cursor()
+    cur.execute(f"CREATE OR REPLACE VIEW b_{vid} AS SELECT * FROM {meta['reader_sql']}")
+    sql = f"SELECT * FROM b_{vid}"
+    for d in meta["derived"]:
+        sql = f"SELECT *, {d['sql']} AS {q_ident(d['name'])} FROM ({sql})"
+    cur.execute(f"CREATE OR REPLACE VIEW v_{vid} AS {sql}")
+    if ds.get("x_col") == "__index__":
+        cur.execute(f"CREATE OR REPLACE VIEW vi_{vid} AS SELECT (row_number() OVER () - 1) AS __row_idx, * FROM v_{vid}")
+        ds["view_name"] = f"vi_{vid}"
     else:
-        reader_sql = f"read_csv_auto({q_str(norm_path)}, ignore_errors=true, sample_size=20480)"
+        ds["view_name"] = f"v_{vid}"
+    ds["derived"] = [{k: v for k, v in d.items() if k != "sql"} for d in meta["derived"]]
 
-    try:
-        con.cursor().execute(f"CREATE OR REPLACE VIEW {view_name} AS SELECT (row_number() OVER () - 1) AS __row_idx, * FROM {reader_sql}")
-        schema_rows = con.cursor().execute(f"DESCRIBE {view_name}").fetchall()
-        row_count = int(con.cursor().execute(f"SELECT COUNT(*) FROM {view_name}").fetchone()[0])
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"파일 등록 실패 ({display_name}): {exc}")
 
+def describe_into(ds: Dict[str, Any]) -> Optional[str]:
+    """v_ 뷰의 스키마로 columns/타입을 다시 채운다. 가장 그럴듯한 시간 컬럼 이름을 돌려준다."""
+    view = f"v_{ds['id']}"
     columns: List[str] = []
     col_types: Dict[str, str] = {}
     raw_types: Dict[str, str] = {}
@@ -117,17 +120,15 @@ def register_dataset_view(display_name: str, file_path: str, fmt: str) -> Dict[s
     best_time_col: Optional[str] = None
     best_score = -1
 
-    for col_name, col_dtype, *_ in schema_rows:
-        if col_name == "__row_idx":
-            continue
+    for col_name, col_dtype, *_ in con.cursor().execute(f"DESCRIBE {view}").fetchall():
         columns.append(col_name)
         raw_types[col_name] = col_dtype
         ctype = classify_duckdb_type(col_dtype)
 
-        # If string column has timestamp-like name, probe 5 rows to check castability
+        # If string column has timestamp-like name, probe 20 rows to check castability
         if ctype == "string" and TIME_NAME_REGEX.search(col_name):
             probe = con.cursor().execute(
-                f"SELECT COUNT(TRY_CAST({q_ident(col_name)} AS TIMESTAMP)) FROM (SELECT {q_ident(col_name)} FROM {view_name} LIMIT 20)"
+                f"SELECT COUNT(TRY_CAST({q_ident(col_name)} AS TIMESTAMP)) FROM (SELECT {q_ident(col_name)} FROM {view} LIMIT 20)"
             ).fetchone()[0]
             if probe > 0:
                 ctype = "datetime"
@@ -135,42 +136,155 @@ def register_dataset_view(display_name: str, file_path: str, fmt: str) -> Dict[s
         col_types[col_name] = ctype
         if ctype == "numeric":
             numeric_cols.append(col_name)
-
         if ctype == "datetime":
             score = 2 if TIME_NAME_REGEX.search(col_name) else 1
             if score > best_score:
-                best_score = score
-                best_time_col = col_name
+                best_score, best_time_col = score, col_name
 
-    default_x = best_time_col or "__index__"
-    default_x_type = "datetime" if best_time_col else "index"
+    ds.update(columns=columns, col_types=col_types, raw_types=raw_types, numeric_cols=numeric_cols)
+    return best_time_col
 
-    ds_meta = {
-        "id": ds_id,
-        "view_name": view_name,
-        "name": display_name,
-        "path": norm_path,
-        "format": fmt,
-        "row_count": row_count,
-        "columns": columns,
-        "col_types": col_types,
-        "raw_types": raw_types,
-        "numeric_cols": numeric_cols,
-        "x_col": default_x,
-        "x_type": default_x_type,
-    }
+
+def register_dataset_view(display_name: str, file_path: str, fmt: str) -> Dict[str, Any]:
+    global DATASET_COUNTER
+    DATASET_COUNTER += 1
+    ds_id = f"ds_{DATASET_COUNTER}"
+    norm_path = normalize_duckdb_path(file_path)
+
+    if fmt == "PARQUET":
+        reader_sql = f"read_parquet({q_str(norm_path)}, union_by_name=true)"
+    else:
+        reader_sql = f"read_csv_auto({q_str(norm_path)}, ignore_errors=true, sample_size=20480)"
+
+    INTERNAL[ds_id] = {"reader_sql": reader_sql, "derived": [], "minx": {}}
+    ds_meta: Dict[str, Any] = {"id": ds_id, "name": display_name, "path": norm_path, "format": fmt, "x_col": ""}
+    try:
+        build_views(ds_meta)
+        best_time_col = describe_into(ds_meta)
+        ds_meta["row_count"] = int(con.cursor().execute(f"SELECT COUNT(*) FROM v_{ds_id}").fetchone()[0])
+    except Exception as exc:
+        INTERNAL.pop(ds_id, None)
+        raise HTTPException(status_code=400, detail=f"파일 등록 실패 ({display_name}): {exc}")
+
+    ds_meta["x_col"] = best_time_col or "__index__"
+    ds_meta["x_type"] = "datetime" if best_time_col else "index"
+    build_views(ds_meta)   # X가 인덱스면 행 번호 뷰를 이때 만든다
     DATASETS[ds_id] = ds_meta
     return ds_meta
 
 
-def range_sql(x_expr: str, req: Any) -> str:
-    """x_min/x_max 구간 조건 (없으면 항상 참)."""
-    parts = ["TRUE"]
-    if req.x_min is not None:
-        parts.append(f"{x_expr} >= {float(req.x_min)}")
-    if req.x_max is not None:
-        parts.append(f"{x_expr} <= {float(req.x_max)}")
-    return " AND ".join(parts)
+# ==============================================================================
+# 시리즈 변환: 마커 기반 구간 시간 정렬(warp) + 이동/배율
+#   x' = pivot + (warp(x) - pivot) * xscale + xshift      y' = y * yscale + yoffset
+#   warp는 (raw_lo, out_lo, slope) 구간 목록 하나에서 SQL CASE와 Python 함수를 모두 만든다.
+# ==============================================================================
+def build_warp_segments(anchors: List[Dict[str, Any]]) -> List[tuple]:
+    """앵커(src=대상 원본 시각, dst=기준 시각, keep=이 앵커 다음 구간 길이를 보존)로 누적 구간 목록을 만든다.
+    왼쪽에서 오른쪽으로 누적하므로 연속이고 단조 증가한다. keep 구간은 기울기 1(쉬는 구간), 아니면 기준 구간 길이에 맞춘다."""
+    if not anchors:
+        return []
+    a = sorted(anchors, key=lambda t: t["src"])
+    for p, q in zip(a, a[1:]):
+        if q["src"] <= p["src"]:
+            raise HTTPException(status_code=400, detail="시간 맞춤: 같은 위치의 마커가 두 번 선택되었습니다.")
+        if not p["keep"] and q["dst"] <= p["dst"]:
+            raise HTTPException(status_code=400, detail="시간 맞춤: 기준 마커의 순서가 대상과 달라 구간 길이가 0 이하가 됩니다.")
+    segs: List[tuple] = []
+    out = float(a[0]["dst"])
+    for i, p in enumerate(a):
+        if i + 1 < len(a):
+            q = a[i + 1]
+            src_len = float(q["src"]) - float(p["src"])
+            out_len = src_len if p["keep"] else float(q["dst"]) - float(p["dst"])
+            segs.append((float(p["src"]), out, out_len / src_len))
+            out += out_len
+        else:
+            segs.append((float(p["src"]), out, 1.0))
+    return segs
+
+
+def warp_fwd(x: float, segs: List[tuple]) -> float:
+    if not segs:
+        return x
+    if x < segs[0][0]:
+        return segs[0][1] + (x - segs[0][0])
+    lo, out, k = segs[bisect_right([s[0] for s in segs], x) - 1]
+    return out + (x - lo) * k
+
+
+def warp_inv(y: float, segs: List[tuple]) -> float:
+    if not segs:
+        return y
+    if y < segs[0][1]:
+        return segs[0][0] + (y - segs[0][1])
+    lo, out, k = segs[bisect_right([s[1] for s in segs], y) - 1]
+    return lo + (y - out) / k
+
+
+def warp_sql(xe: str, segs: List[tuple]) -> str:
+    whens = [f"WHEN {xe} < {segs[0][0]!r} THEN {segs[0][1]!r} + ({xe} - {segs[0][0]!r})"]
+    for i, (lo, out, k) in enumerate(segs):
+        expr = f"{out!r} + ({xe} - {lo!r}) * {k!r}"
+        if i + 1 < len(segs):
+            whens.append(f"WHEN {xe} < {segs[i + 1][0]!r} THEN {expr}")
+        else:
+            return f"(CASE {' '.join(whens)} ELSE {expr} END)"
+    return ""
+
+
+class XForm:
+    """시리즈 하나의 X/Y 변환. 단조 증가라서 확대 구간을 원본 X로 되돌려 WHERE에 쓸 수 있다(파티션 가지치기 유지)."""
+
+    def __init__(self, ds: Dict[str, Any], spec: "SeriesSpec"):
+        self.segs = build_warp_segments([a.model_dump() for a in (spec.warp or [])])
+        self.xs, self.xsh, self.ys, self.yo = spec.xscale, spec.xshift, spec.yscale, spec.yoffset
+        self.x_identity = not self.segs and self.xs == 1.0 and self.xsh == 0.0
+        self.y_identity = self.ys == 1.0 and self.yo == 0.0
+        self.pivot = 0.0
+        if self.xs != 1.0:
+            self.pivot = warp_fwd(dataset_min_x(ds), self.segs)
+
+    def fwd(self, x: float) -> float:
+        return self.pivot + (warp_fwd(x, self.segs) - self.pivot) * self.xs + self.xsh
+
+    def inv(self, x: float) -> float:
+        return warp_inv(self.pivot + (x - self.xsh - self.pivot) / self.xs, self.segs)
+
+    def x_sql(self, xr: str) -> str:
+        if self.x_identity:
+            return xr
+        w = warp_sql(xr, self.segs) if self.segs else xr
+        return f"({self.pivot!r} + ({w} - {self.pivot!r}) * {self.xs!r} + {self.xsh!r})"
+
+    def y_sql(self, column: str) -> str:
+        y = f"TRY_CAST({q_ident(column)} AS DOUBLE)"
+        return y if self.y_identity else f"({y} * {self.ys!r} + {self.yo!r})"
+
+    def range_parts(self, xr: str, x_min: Optional[float], x_max: Optional[float]) -> List[str]:
+        parts = []
+        if x_min is not None:
+            parts.append(f"{xr} >= {self.inv(float(x_min))!r}")
+        if x_max is not None:
+            parts.append(f"{xr} <= {self.inv(float(x_max))!r}")
+        return parts
+
+
+def dataset_min_x(ds: Dict[str, Any]) -> float:
+    cache = INTERNAL[ds["id"]]["minx"]
+    if ds["x_col"] not in cache:
+        v = con.cursor().execute(f"SELECT MIN({get_x_expression(ds)}) FROM {ds['view_name']}").fetchone()[0]
+        cache[ds["x_col"]] = float(v) if v is not None else 0.0
+    return cache[ds["x_col"]]
+
+
+def fetch_markers(ds: Dict[str, Any], column: str, limit: int = 5000, where_extra: str = "TRUE") -> List[tuple]:
+    """주석(마커) 컬럼에 값이 있는 행: [(원본 x, 문자열)]"""
+    xr = get_x_expression(ds)
+    c = f"TRIM(CAST({q_ident(column)} AS VARCHAR))"
+    return con.cursor().execute(
+        f"SELECT {xr} AS x, {c} AS label FROM {ds['view_name']} "
+        f"WHERE {xr} IS NOT NULL AND {c} <> '' AND {where_extra} ORDER BY x LIMIT {int(limit)}"
+    ).fetchall()
 
 
 def safe_float(val: Any) -> Optional[float]:
@@ -191,9 +305,20 @@ class XAxisUpdateRequest(BaseModel):
     x_col: str
 
 
+class WarpAnchor(BaseModel):
+    src: float = Field(allow_inf_nan=False)   # 대상 데이터셋의 원본 X
+    dst: float = Field(allow_inf_nan=False)   # 기준(맞출 대상) X
+    keep: bool = False                        # True면 이 앵커 다음 구간은 길이를 보존(쉬는 구간)
+
+
 class SeriesSpec(BaseModel):
     dataset_id: str
     column: str
+    xshift: float = Field(default=0.0, allow_inf_nan=False)
+    xscale: float = Field(default=1.0, gt=0, allow_inf_nan=False)
+    yscale: float = Field(default=1.0, allow_inf_nan=False)
+    yoffset: float = Field(default=0.0, allow_inf_nan=False)
+    warp: Optional[List[WarpAnchor]] = Field(default=None, max_length=400)
 
 
 class TimeSeriesQueryRequest(BaseModel):
@@ -207,6 +332,7 @@ class TimeSeriesQueryRequest(BaseModel):
     anomaly_enabled: bool = False
     anomaly_method: Literal["zscore", "iqr"] = "zscore"
     anomaly_threshold: float = Field(default=3.0, ge=1.0, le=10.0)
+    marker_columns: Dict[str, str] = {}   # dataset_id -> 마커(주석) 컬럼
 
 
 class MultiSeriesRequest(BaseModel):
@@ -390,6 +516,7 @@ def update_xaxis(dataset_id: str, req: XAxisUpdateRequest):
 
     ds["x_col"] = req.x_col
     ds["x_type"] = "index" if req.x_col == "__index__" else ds["col_types"].get(req.x_col, "numeric")
+    build_views(ds)
     return {"dataset": ds}
 
 
@@ -398,10 +525,12 @@ def delete_dataset(dataset_id: str):
     ds = DATASETS.pop(dataset_id, None)
     if not ds:
         raise HTTPException(status_code=404, detail="데이터셋을 찾을 수 없습니다.")
-    try:
-        con.cursor().execute(f"DROP VIEW IF EXISTS {ds['view_name']}")
-    except Exception:
-        pass
+    INTERNAL.pop(dataset_id, None)
+    for prefix in ("vi_", "v_", "b_"):   # 파생 컬럼 뷰가 b_를 참조하므로 위에서부터 지운다
+        try:
+            con.cursor().execute(f"DROP VIEW IF EXISTS {prefix}{dataset_id}")
+        except Exception:
+            pass
     return {"deleted": dataset_id}
 
 
@@ -412,6 +541,7 @@ def delete_dataset(dataset_id: str):
 def query_timeseries(req: TimeSeriesQueryRequest):
     results = []
     all_anomalies = []
+    marker_sigs = set()   # 같은 데이터셋+같은 변환이면 마커를 한 번만 내려준다(수직선 중복 방지)
 
     for spec in req.series:
         ds = DATASETS.get(spec.dataset_id)
@@ -419,15 +549,22 @@ def query_timeseries(req: TimeSeriesQueryRequest):
             continue
 
         view = ds["view_name"]
-        x_expr = get_x_expression(ds)
-        y_expr = f"TRY_CAST({q_ident(spec.column)} AS DOUBLE)"
+        xf = XForm(ds, spec)
+        xr = get_x_expression(ds)       # 원본 X (WHERE용)
+        x_expr = xf.x_sql(xr)           # 변환된 X (SELECT/버킷용)
+        y_expr = xf.y_sql(spec.column)
 
-        where_parts = [f"{x_expr} IS NOT NULL", f"{y_expr} IS NOT NULL"]
-        if req.x_min is not None:
-            where_parts.append(f"{x_expr} >= {float(req.x_min)}")
-        if req.x_max is not None:
-            where_parts.append(f"{x_expr} <= {float(req.x_max)}")
+        where_parts = [f"{xr} IS NOT NULL", f"{y_expr} IS NOT NULL"] + xf.range_parts(xr, req.x_min, req.x_max)
         where_sql = " AND ".join(where_parts)
+
+        markers = None
+        mcol = req.marker_columns.get(ds["id"])
+        if mcol and mcol in ds["columns"]:
+            sig = (ds["id"], spec.model_dump_json(exclude={"column"}))
+            if sig not in marker_sigs:
+                marker_sigs.add(sig)
+                rows_m = fetch_markers(ds, mcol, 2000, " AND ".join(["TRUE"] + xf.range_parts(xr, req.x_min, req.x_max)))
+                markers = {"column": mcol, "x": [xf.fwd(float(r[0])) for r in rows_m], "label": [r[1] for r in rows_m]}
 
         # 1. Compute Summary Statistics & Viewport Bounds in a single DuckDB scan
         stats_row = con.cursor().execute(
@@ -464,6 +601,7 @@ def query_timeseries(req: TimeSeriesQueryRequest):
                 "stats": None,
                 "anomalies_x": [],
                 "anomalies_y": [],
+                "markers": markers,
             })
             continue
 
@@ -614,6 +752,7 @@ def query_timeseries(req: TimeSeriesQueryRequest):
             "y": ys,
             "anomalies_x": anom_x,
             "anomalies_y": anom_y,
+            "markers": markers,
             "anomaly_total": anom_count,
             "stats": {
                 "count": cnt,
@@ -645,15 +784,9 @@ def query_distribution(req: MultiSeriesRequest):
         if not ds or spec.column not in ds["columns"]:
             continue
         view = ds["view_name"]
-        x_expr = get_x_expression(ds)
-        y_expr = f"TRY_CAST({q_ident(spec.column)} AS DOUBLE)"
-
-        where_parts = [f"{y_expr} IS NOT NULL"]
-        if req.x_min is not None:
-            where_parts.append(f"{x_expr} >= {float(req.x_min)}")
-        if req.x_max is not None:
-            where_parts.append(f"{x_expr} <= {float(req.x_max)}")
-        where_sql = " AND ".join(where_parts)
+        xf = XForm(ds, spec)
+        y_expr = xf.y_sql(spec.column)
+        where_sql = " AND ".join([f"{y_expr} IS NOT NULL"] + xf.range_parts(get_x_expression(ds), req.x_min, req.x_max))
 
         bounds = con.cursor().execute(
             f"""
@@ -724,26 +857,27 @@ def query_correlation(req: MultiSeriesRequest):
 
     for i in range(n):
         for j in range(i + 1, n):
-            ds_a = DATASETS[specs[i].dataset_id]
-            ds_b = DATASETS[specs[j].dataset_id]
-            ya = f"TRY_CAST({q_ident(specs[i].column)} AS DOUBLE)"
-            yb = f"TRY_CAST({q_ident(specs[j].column)} AS DOUBLE)"
+            ds_a, ds_b = DATASETS[specs[i].dataset_id], DATASETS[specs[j].dataset_id]
+            fa, fb = XForm(ds_a, specs[i]), XForm(ds_b, specs[j])
+            ya, yb = fa.y_sql(specs[i].column), fb.y_sql(specs[j].column)
+            xra, xrb = get_x_expression(ds_a), get_x_expression(ds_b)
 
-            if ds_a["id"] == ds_b["id"]:
-                xr = range_sql(get_x_expression(ds_a), req)
-                r_val = con.cursor().execute(f"SELECT CORR({ya}, {yb}) FROM {ds_a['view_name']} WHERE {xr}").fetchone()[0]
+            if ds_a["id"] == ds_b["id"] and fa.x_identity and fb.x_identity:
+                rng = " AND ".join(["TRUE"] + fa.range_parts(xra, req.x_min, req.x_max))
+                r_val = con.cursor().execute(f"SELECT CORR({ya}, {yb}) FROM {ds_a['view_name']} WHERE {rng}").fetchone()[0]
             else:
-                xa = get_x_expression(ds_a)
-                xb = get_x_expression(ds_b)
+                # 서로 다른 데이터셋(또는 변환이 다른 시리즈)은 변환된 시간축 기준 ASOF JOIN
+                ra = " AND ".join(["TRUE"] + fa.range_parts(xra, req.x_min, req.x_max))
+                rb = " AND ".join(["TRUE"] + fb.range_parts(xrb, req.x_min, req.x_max))
                 r_val = con.cursor().execute(
                     f"""
                     WITH a AS (
-                        SELECT {xa} AS x, {ya} AS y FROM {ds_a['view_name']}
-                        WHERE {xa} IS NOT NULL AND {ya} IS NOT NULL AND {range_sql(xa, req)} ORDER BY x
+                        SELECT {fa.x_sql(xra)} AS x, {ya} AS y FROM {ds_a['view_name']}
+                        WHERE {xra} IS NOT NULL AND {ya} IS NOT NULL AND {ra} ORDER BY x
                     ),
                     b AS (
-                        SELECT {xb} AS x, {yb} AS y FROM {ds_b['view_name']}
-                        WHERE {xb} IS NOT NULL AND {yb} IS NOT NULL AND {range_sql(xb, req)} ORDER BY x
+                        SELECT {fb.x_sql(xrb)} AS x, {yb} AS y FROM {ds_b['view_name']}
+                        WHERE {xrb} IS NOT NULL AND {yb} IS NOT NULL AND {rb} ORDER BY x
                     )
                     SELECT CORR(a.y, b.y)
                     FROM a ASOF JOIN b ON a.x >= b.x
@@ -769,15 +903,11 @@ def query_fft(req: FFTRequest):
             continue
 
         view = ds["view_name"]
-        x_expr = get_x_expression(ds)
-        y_expr = f"TRY_CAST({q_ident(spec.column)} AS DOUBLE)"
-
-        where_parts = [f"{x_expr} IS NOT NULL", f"{y_expr} IS NOT NULL"]
-        if req.x_min is not None:
-            where_parts.append(f"{x_expr} >= {float(req.x_min)}")
-        if req.x_max is not None:
-            where_parts.append(f"{x_expr} <= {float(req.x_max)}")
-        where_sql = " AND ".join(where_parts)
+        xf = XForm(ds, spec)
+        xr = get_x_expression(ds)
+        x_expr = xf.x_sql(xr)
+        y_expr = xf.y_sql(spec.column)
+        where_sql = " AND ".join([f"{xr} IS NOT NULL", f"{y_expr} IS NOT NULL"] + xf.range_parts(xr, req.x_min, req.x_max))
 
         # Fetch evenly strided slice up to max_samples so FFT stays sub-second even on 10M rows
         total = int(con.cursor().execute(f"SELECT COUNT(*) FROM {view} WHERE {where_sql}").fetchone()[0])
@@ -890,3 +1020,226 @@ def preview_dataset(
         "page_size": page_size,
         "rows": formatted_rows,
     }
+
+
+# ==============================================================================
+# API Endpoints: 마커(주석) / 파생 컬럼 / 내보내기 / 파일 탐색 / Parquet 변환
+# ==============================================================================
+@app.get("/api/datasets/{dataset_id}/marker-columns")
+def marker_columns(dataset_id: str):
+    """문자열 컬럼 중 값이 들어 있는 행이 있는 것(마커 후보). 등록 때가 아니라 설정을 열 때 한 번만 스캔한다."""
+    ds = DATASETS.get(dataset_id)
+    if not ds:
+        raise HTTPException(status_code=404, detail="데이터셋을 찾을 수 없습니다.")
+    cols = [c for c in ds["columns"] if ds["col_types"].get(c) == "string" and c != ds["x_col"]]
+    if not cols:
+        return {"columns": []}
+    sel = ", ".join(f"COUNT(NULLIF(TRIM(CAST({q_ident(c)} AS VARCHAR)), ''))" for c in cols)
+    row = con.cursor().execute(f"SELECT {sel} FROM {ds['view_name']}").fetchone()
+    out = [{"column": c, "count": int(n), "likely": 0 < int(n) <= max(1000, ds["row_count"] * 0.05)} for c, n in zip(cols, row) if n]
+    out.sort(key=lambda t: t["count"])
+    return {"columns": out}
+
+
+@app.get("/api/datasets/{dataset_id}/markers")
+def list_markers(dataset_id: str, column: str, limit: int = Query(default=2000, ge=1, le=20000)):
+    ds = DATASETS.get(dataset_id)
+    if not ds or column not in ds["columns"]:
+        raise HTTPException(status_code=404, detail="데이터셋 또는 컬럼을 찾을 수 없습니다.")
+    rows = fetch_markers(ds, column, limit + 1)
+    return {"markers": [{"x": float(x), "label": lb} for x, lb in rows[:limit]], "truncated": len(rows) > limit}
+
+
+FORMULA_FUNCS = {"abs", "sqrt", "ln", "log", "log10", "log2", "exp", "power", "pow", "round", "floor", "ceil",
+                 "least", "greatest", "sin", "cos", "tan", "sign", "coalesce"}
+FORMULA_TOKEN = re.compile(r'\s*(?:(\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)|("(?:[^"]|"")+")|([^\W\d]\w*)|([-+*/%(),]))')
+
+
+def compile_formula(expr: str, columns: List[str]) -> str:
+    """사용자 수식을 안전한 SQL로 바꾼다: 숫자, 사칙연산, 허용 함수, 이 데이터셋의 컬럼만 통과(열린 SQL 아님)."""
+    expr, pos, out = expr.strip(), 0, []
+    while pos < len(expr):
+        m = FORMULA_TOKEN.match(expr, pos)
+        if not m:
+            raise HTTPException(status_code=400, detail=f"수식에 허용되지 않는 문자가 있습니다: …{expr[pos:pos + 12]!r}")
+        pos = m.end()
+        num, qid, ident, op = m.groups()
+        if num or op:
+            out.append(num or op)
+        elif qid or ident:
+            name = qid[1:-1].replace('""', '"') if qid else ident
+            if ident and expr[pos:].lstrip().startswith("("):
+                if ident.lower() not in FORMULA_FUNCS:
+                    raise HTTPException(status_code=400, detail=f"허용되지 않는 함수: {ident}")
+                out.append(ident.upper())
+            elif name in columns:
+                out.append(f"TRY_CAST({q_ident(name)} AS DOUBLE)")
+            else:
+                raise HTTPException(status_code=400, detail=f"알 수 없는 컬럼: {name}")
+    if not out:
+        raise HTTPException(status_code=400, detail="수식이 비어 있습니다.")
+    return "(" + " ".join(out) + ")"
+
+
+class DerivedRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+    kind: Literal["diff", "ratio", "sum", "ma", "mstd", "delta", "expr"]
+    a: Optional[str] = None
+    b: Optional[str] = None
+    window: int = Field(default=10, ge=2, le=100000)
+    expr: Optional[str] = Field(default=None, max_length=500)
+
+
+def derived_sql(ds: Dict[str, Any], req: DerivedRequest) -> str:
+    cols = ds["columns"]
+
+    def need(c: Optional[str]) -> str:
+        if not c or c not in cols:
+            raise HTTPException(status_code=400, detail=f"컬럼을 선택해 주세요: {c}")
+        return f"TRY_CAST({q_ident(c)} AS DOUBLE)"
+
+    # shortcut: 창 함수는 쿼리마다 전체 정렬이 필요하다 — 아주 큰 파일에서는 느리다. 필요하면 Parquet 파생 파일로 저장.
+    order = "" if ds["x_col"] == "__index__" else f"ORDER BY {get_x_expression(ds)}"
+    if req.kind == "expr":
+        return compile_formula(req.expr or "", cols)
+    if req.kind in ("diff", "sum", "ratio"):
+        a, b = need(req.a), need(req.b)
+        return {"diff": f"({a} - {b})", "sum": f"({a} + {b})", "ratio": f"({a} / NULLIF({b}, 0))"}[req.kind]
+    a = need(req.a)
+    if req.kind == "delta":
+        return f"({a} - LAG({a}) OVER ({order}))"
+    frame = f"ROWS BETWEEN {req.window - 1} PRECEDING AND CURRENT ROW"
+    fn = "AVG" if req.kind == "ma" else "STDDEV_SAMP"
+    return f"{fn}({a}) OVER ({order} {frame})"
+
+
+def apply_derived(ds: Dict[str, Any], req: DerivedRequest) -> None:
+    meta = INTERNAL[ds["id"]]
+    name = req.name.strip()
+    if not name or name in ds["columns"] or name == "__row_idx":
+        raise HTTPException(status_code=400, detail=f"이미 있는 컬럼 이름이거나 사용할 수 없는 이름입니다: {name}")
+    if len(meta["derived"]) >= 20:
+        raise HTTPException(status_code=400, detail="파생 컬럼은 데이터셋당 20개까지입니다.")
+    old = list(meta["derived"])
+    meta["derived"].append({**req.model_dump(), "name": name, "sql": derived_sql(ds, req)})
+    try:
+        build_views(ds)
+        describe_into(ds)   # DESCRIBE가 바인딩 오류(없는 컬럼/함수)를 잡아낸다 — 데이터는 읽지 않는다
+    except Exception as exc:
+        meta["derived"] = old
+        build_views(ds)
+        describe_into(ds)
+        raise HTTPException(status_code=400, detail=f"파생 컬럼을 만들 수 없습니다: {exc}")
+
+
+@app.post("/api/datasets/{dataset_id}/derived")
+def add_derived(dataset_id: str, req: DerivedRequest):
+    ds = DATASETS.get(dataset_id)
+    if not ds:
+        raise HTTPException(status_code=404, detail="데이터셋을 찾을 수 없습니다.")
+    apply_derived(ds, req)
+    return {"dataset": ds}
+
+
+@app.delete("/api/datasets/{dataset_id}/derived/{name}")
+def delete_derived(dataset_id: str, name: str):
+    ds = DATASETS.get(dataset_id)
+    if not ds:
+        raise HTTPException(status_code=404, detail="데이터셋을 찾을 수 없습니다.")
+    meta = INTERNAL[dataset_id]
+    old = list(meta["derived"])
+    meta["derived"] = [d for d in old if d["name"] != name]
+    if len(meta["derived"]) == len(old):
+        raise HTTPException(status_code=404, detail="파생 컬럼이 없습니다.")
+    try:
+        build_views(ds)
+        describe_into(ds)
+    except Exception as exc:   # 다른 파생 컬럼이 이 컬럼을 쓰고 있으면 되돌린다
+        meta["derived"] = old
+        build_views(ds)
+        describe_into(ds)
+        raise HTTPException(status_code=400, detail=f"다른 파생 컬럼이 사용 중이라 삭제할 수 없습니다: {exc}")
+    return {"dataset": ds}
+
+
+@app.post("/api/export/csv")
+def export_csv(req: TimeSeriesQueryRequest):
+    """현재 구간의 원본 행(다운샘플 없음)을 long 형식 CSV로 내려준다. 시간 맞춤/이동/배율이 반영된 값이다."""
+    selects = []
+    for spec in req.series:
+        ds = DATASETS.get(spec.dataset_id)
+        if not ds or spec.column not in ds["columns"]:
+            continue
+        xf = XForm(ds, spec)
+        xr = get_x_expression(ds)
+        xt, y = xf.x_sql(xr), xf.y_sql(spec.column)
+        xs = f"CAST(epoch_ms(CAST(ROUND({xt}) AS BIGINT)) AS VARCHAR)" if ds["x_type"] == "datetime" else f"CAST({xt} AS VARCHAR)"
+        where = " AND ".join([f"{xr} IS NOT NULL", f"{y} IS NOT NULL"] + xf.range_parts(xr, req.x_min, req.x_max))
+        selects.append(
+            f"SELECT {q_str(ds['name'])} AS dataset, {q_str(spec.column)} AS series, {xs} AS x, {y} AS value, {xt} AS xs "
+            f"FROM {ds['view_name']} WHERE {where}"
+        )
+    if not selects:
+        raise HTTPException(status_code=400, detail="내보낼 시리즈가 없습니다.")
+    dest = TEMP_DIR / f"export_{uuid.uuid4().hex}.csv"
+    con.cursor().execute(
+        f"COPY (SELECT dataset, series, x, value FROM ({' UNION ALL '.join(selects)}) ORDER BY dataset, series, xs LIMIT 5000000) "
+        f"TO {q_str(normalize_duckdb_path(str(dest)))} (HEADER, DELIMITER ',')"
+    )
+    return FileResponse(str(dest), media_type="text/csv", filename="ts_export.csv", background=BackgroundTask(os.remove, str(dest)))
+
+
+DATA_EXTS = {".parquet", ".pq", ".csv", ".tsv", ".tab", ".txt"}
+
+
+@app.get("/api/fs/list")
+def fs_list(path: str = ""):
+    """로컬 폴더 탐색(파일을 올리지 않고 경로만 연결). 서버가 내 PC에서 도는 앱이라 경로 등록과 같은 권한이다."""
+    p = (Path(path).expanduser() if path.strip() else Path.home())
+    try:
+        p = p.resolve()
+        if not p.is_dir():
+            raise HTTPException(status_code=400, detail=f"폴더가 아닙니다: {path}")
+        entries = []
+        for e in sorted(p.iterdir(), key=lambda e: (not e.is_dir(), e.name.lower())):
+            if e.name.startswith("."):
+                continue
+            try:
+                if e.is_dir():
+                    entries.append({"name": e.name, "kind": "dir", "full": str(e)})
+                elif e.suffix.lower() in DATA_EXTS:
+                    entries.append({"name": e.name, "kind": "file", "full": str(e), "size": e.stat().st_size})
+            except OSError:
+                continue
+            if len(entries) >= 3000:
+                break
+    except PermissionError:
+        raise HTTPException(status_code=403, detail="이 폴더를 읽을 권한이 없습니다.")
+    return {"path": str(p), "parent": str(p.parent) if p.parent != p else None, "entries": entries}
+
+
+@app.post("/api/datasets/{dataset_id}/to-parquet")
+def convert_to_parquet(dataset_id: str):
+    """큰 CSV/TSV를 한 번 Parquet으로 저장하고 그 파일로 갈아탄다(이후 조회가 훨씬 빠르다)."""
+    ds = DATASETS.get(dataset_id)
+    if not ds:
+        raise HTTPException(status_code=404, detail="데이터셋을 찾을 수 없습니다.")
+    if ds["format"] == "PARQUET":
+        raise HTTPException(status_code=400, detail="이미 Parquet 데이터셋입니다.")
+    stem = re.sub(r"[^\w.\-]+", "_", Path(ds["name"]).stem) or "dataset"
+    dest, n = UPLOAD_DIR / f"{stem}.parquet", 1
+    while dest.exists():
+        dest = UPLOAD_DIR / f"{stem}_{n}.parquet"
+        n += 1
+    try:
+        con.cursor().execute(f"COPY (SELECT * FROM b_{dataset_id}) TO {q_str(normalize_duckdb_path(str(dest)))} (FORMAT PARQUET, COMPRESSION ZSTD)")
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"변환 실패: {exc}")
+    new = register_dataset_view(dest.name, str(dest), "PARQUET")
+    if ds["x_col"] in new["columns"] or ds["x_col"] == "__index__":
+        new["x_col"], new["x_type"] = ds["x_col"], ds["x_type"]
+    for d in ds["derived"]:
+        apply_derived(new, DerivedRequest(**d))
+    build_views(new)
+    delete_dataset(dataset_id)
+    return {"dataset": new, "replaced": dataset_id}
