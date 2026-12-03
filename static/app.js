@@ -37,6 +37,14 @@ const ICONS = {
   eyeoff: '<path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z" opacity="0.45"/><path d="M3 3l18 18"/>',
   grip: '<g fill="currentColor" stroke="none"><circle cx="9" cy="6" r="1.5"/><circle cx="15" cy="6" r="1.5"/><circle cx="9" cy="12" r="1.5"/><circle cx="15" cy="12" r="1.5"/><circle cx="9" cy="18" r="1.5"/><circle cx="15" cy="18" r="1.5"/></g>',
   copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a1 1 0 0 1 1-1h10"/>',
+  flag: '<path d="M5 21V4m0 0h11l-2 4 2 4H5"/>',
+  sliders: '<path d="M4 7h9m4 0h3M4 17h3m4 0h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/>',
+  download: '<path d="M12 4v11m0 0 4-4m-4 4-4-4"/><path d="M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/>',
+  folder: '<path d="M3 7a1 1 0 0 1 1-1h5l2 2h8a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z"/>',
+  fx: '<path d="M9 4c-2 0-3 1-3 3v10c0 2-1 3-3 3M5 11h5m3 0 6 7m0-7-6 7"/>',
+  clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+  help: '<circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.7.4-1 1-1 1.7M12 17h.01"/>',
+  undo: '<path d="M9 14 4 9l5-5"/><path d="M4 9h10a6 6 0 0 1 0 12h-3"/>',
 };
 const icon = (n) => `<svg class="i" viewBox="0 0 24 24" aria-hidden="true">${ICONS[n]}</svg>`;
 
@@ -54,7 +62,11 @@ const state = {
   activeTab: 'explorer',
   lastAnomalies: [],
   previewPage: 1, previewDs: null,
+  markerCol: {},           // dsId -> 마커(주석) 컬럼
+  sync: {},                // dsId -> { ref: dsId, anchors:[{src,dst,keep,label}] }  마커 기준 시간 맞춤
+  undo: [],                // 삭제한 차트 (되돌리기)
 };
+const defaultOpts = () => ({ norm: 'raw', smooth: 'none', smoothWin: 15, anom: false, anomMethod: 'zscore', anomThresh: 3, buckets: 1000 });
 
 /* ─────────────── 유틸 ─────────────── */
 const css = (n) => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
@@ -65,14 +77,33 @@ const chartById = (id) => state.charts.find((c) => c.id === id);
 const activeChart = () => chartById(state.activeId);
 const colorIdx = (key) => state.colors[key] ?? 0;
 const isShown = (s) => !!dsById(s.dataset_id) && !state.hiddenDs.has(s.dataset_id);
-const chartSpecs = (c) => Object.values(c.series).filter(isShown).map((s) => ({ dataset_id: s.dataset_id, column: s.column }));
+function specOf(s) {
+  const o = { dataset_id: s.dataset_id, column: s.column };
+  if (s.xshift) o.xshift = s.xshift;
+  if (s.xscale && s.xscale !== 1) o.xscale = s.xscale;
+  if (s.yscale !== undefined && s.yscale !== 1) o.yscale = s.yscale;
+  if (s.yoffset) o.yoffset = s.yoffset;
+  const sy = state.sync[s.dataset_id];
+  if (sy && sy.anchors.length) o.warp = sy.anchors.map(({ src, dst, keep }) => ({ src, dst, keep }));
+  return o;
+}
+const hasXf = (s) => !!(s.xshift || (s.xscale && s.xscale !== 1) || (s.yscale !== undefined && s.yscale !== 1) || s.yoffset);
+const chartSpecs = (c) => Object.values(c.series).filter(isShown).map(specOf);
+const markerColsFor = (specs) => { const m = {}; specs.forEach((sp) => { const col = state.markerCol[sp.dataset_id]; if (col) m[sp.dataset_id] = col; }); return m; };
+const sColor = (key, cfg) => (cfg && cfg.color) || seriesColor(colorIdx(key));        // 실제 색 문자열 (Plotly용)
+const cssColor = (key) => {                                                            // CSS 변수/색 (칩·사이드바용)
+  const cfg = (activeChart() && activeChart().series[key]) || state.charts.map((c) => c.series[key]).find(Boolean);
+  return (cfg && cfg.color) || `var(--s${(colorIdx(key) % 8) + 1})`;
+};
 const getActiveSpecs = () => { const c = activeChart(); return c ? chartSpecs(c) : []; };
 const rangeOf = () => { const c = activeChart(); return { x_min: c ? c.xMin : null, x_max: c ? c.xMax : null }; };
 const shortName = (n) => (n.length > 14 ? n.slice(0, 13) + '…' : n);
 const labelOf = (spec) => `${dsById(spec.dataset_id)?.name} · ${spec.column}`;
 const colorForLabel = (label, fallback = 0) => {
-  const sp = getActiveSpecs().find((s) => labelOf(s) === label);
-  return sp ? colorIdx(keyOf(sp.dataset_id, sp.column)) : fallback;
+  const sp = getActiveSpecs().find((s) => labelOf(s) === label), ac = activeChart();
+  if (!sp) return seriesColor(fallback);
+  const key = keyOf(sp.dataset_id, sp.column);
+  return sColor(key, ac && ac.series[key]);
 };
 
 function fmtNum(v) {
@@ -120,7 +151,7 @@ const inflight = {};
 function guarded(key) { inflight[key]?.abort(); return (inflight[key] = new AbortController()); }
 const setBusy = (card, on) => card && card.classList.toggle('busy', on);
 
-function toast(msg, type = 'info', ms) {
+function toast(msg, type = 'info', ms, action) {
   const box = $('#toasts');
   while (box.children.length >= 4) box.firstChild.remove();
   const el = document.createElement('div');
@@ -128,6 +159,11 @@ function toast(msg, type = 'info', ms) {
   el.innerHTML = `<div class="t-msg">${esc(msg)}</div><button type="button" aria-label="닫기">${icon('x')}</button>`;
   const close = () => el.remove();
   el.querySelector('button').addEventListener('click', close);
+  if (action) {
+    const b = document.createElement('button'); b.type = 'button'; b.className = 't-act'; b.textContent = action.label;
+    b.addEventListener('click', () => { close(); action.fn(); });
+    el.querySelector('button').before(b);
+  }
   box.append(el);
   setTimeout(close, ms || (type === 'error' ? 9000 : 4500));
 }
@@ -265,11 +301,11 @@ function colRowHTML(ds, col) {
   const other = !sel && state.charts.some((c) => c.series[key]);
   const ci = state.colors[key];
   return `
-    <li class="col${sel ? ' on' : ''}${other ? ' other' : ''}" data-key="${esc(key)}" data-name="${esc(col.toLowerCase())}" ${ci !== undefined ? `style="--c:var(--s${(ci % 8) + 1})"` : ''}>
+    <li class="col${sel ? ' on' : ''}${other ? ' other' : ''}" data-key="${esc(key)}" data-name="${esc(col.toLowerCase())}" ${ci !== undefined ? `style="--c:${cssColor(key)}"` : ''}>
       <label class="col-lbl" title="${esc(col)}">
         <input type="checkbox" class="chk-series" data-ds="${esc(ds.id)}" data-col="${esc(col)}" ${sel ? 'checked' : ''} />
         <span class="sw" aria-hidden="true"></span>
-        <span class="col-name">${esc(col)}</span>
+        <span class="col-name">${esc(col)}</span>${(ds.derived || []).some((d) => d.name === col) ? '<span class="fx" title="파생 컬럼">fx</span>' : ''}
       </label>
       <button type="button" class="yax" data-key="${esc(key)}" aria-label="${esc(col)}: ${sel && sel.yAxis === 'y2' ? '오른쪽(Y2)' : '왼쪽(Y1)'} 축 사용 중, 누르면 전환">${sel ? sel.yAxis.toUpperCase() : 'Y1'}</button>
     </li>`;
@@ -304,6 +340,11 @@ function dsCardHTML(ds) {
       <div class="ds-x">
         <label for="x-${esc(ds.id)}">X축</label>
         <select id="x-${esc(ds.id)}" class="input x-select" data-ds="${esc(ds.id)}">${xOpts}</select>
+      </div>
+      <div class="ds-tools">
+        <button type="button" class="link-btn ds-tool" data-act="marker" data-ds="${esc(ds.id)}" title="마커(주석) 컬럼 선택, 차트에 수직선 표시, 다른 데이터셋과 시간 맞춤">${icon('flag')}마커 · 시간 맞춤${state.markerCol[ds.id] ? `<em class="tag">${esc(shortName(state.markerCol[ds.id]))}</em>` : ''}${state.sync[ds.id] ? '<em class="tag on">정렬됨</em>' : ''}</button>
+        <button type="button" class="link-btn ds-tool" data-act="derived" data-ds="${esc(ds.id)}" title="두 컬럼의 차이·비율, 이동평균 같은 계산 컬럼 추가">${icon('fx')}파생 컬럼${(ds.derived || []).length ? `<em class="tag">${ds.derived.length}</em>` : ''}</button>
+        ${ds.format === 'CSV' ? `<button type="button" class="link-btn ds-tool" data-act="parquet" data-ds="${esc(ds.id)}" title="Parquet 파일로 한 번 저장해 이후 조회를 빠르게 합니다">Parquet 변환</button>` : ''}
       </div>
       ${ds.numeric_cols.length > 4 ? `<input type="search" class="input col-filter" data-ds="${esc(ds.id)}" placeholder="이 데이터셋에서 필터" value="${esc(state.colFilter[ds.id] || '')}" aria-label="${esc(ds.name)} 컬럼 필터" autocomplete="off" spellcheck="false" />` : ''}
       ${many ? `<div class="ds-bulk"><button type="button" class="link-btn bulk-on" data-ds="${esc(ds.id)}">보이는 항목 모두 체크</button><button type="button" class="link-btn bulk-off" data-ds="${esc(ds.id)}">모두 해제</button></div>` : ''}
@@ -360,7 +401,7 @@ function syncRow(key) {
   li.classList.toggle('on', !!sel); li.classList.toggle('other', other);
   const cb = $('.chk-series', li); if (cb) cb.checked = !!sel;
   const ci = state.colors[key];
-  if (ci !== undefined && (sel || other)) li.style.setProperty('--c', `var(--s${(ci % 8) + 1})`); else li.style.removeProperty('--c');
+  if (ci !== undefined && (sel || other)) li.style.setProperty('--c', cssColor(key)); else li.style.removeProperty('--c');
   const y = $('.yax', li);
   if (y) {
     const ax = sel ? sel.yAxis : 'y1';
@@ -464,6 +505,12 @@ function initDatasetList() {
     state.colFilter[f.dataset.ds] = f.value; applyFilters();
   });
   list.addEventListener('click', async (e) => {
+    const tool = e.target.closest('.ds-tool');
+    if (tool) {
+      const id = tool.dataset.ds;
+      if (tool.dataset.act === 'parquet') convertToParquet(id); else openDrawer(tool.dataset.act, id);
+      return;
+    }
     const tg = e.target.closest('.ds-toggle');
     if (tg) {
       const id = tg.dataset.ds, open = tg.getAttribute('aria-expanded') !== 'true';
@@ -504,11 +551,56 @@ function initDatasetList() {
   $('#selTarget').addEventListener('change', (e) => { setActive(e.target.value); chartById(e.target.value)?.card.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); });
 }
 
+// 서버가 다시 켜져 파생 컬럼이 사라졌다면 저장해 둔 정의로 다시 만든다.
+async function replayDerived(datasets) {
+  const saved = store.get('derived', {}); let changed = false;
+  for (const ds of datasets) {
+    const specs = saved[ds.path];
+    if (!specs || !specs.length || (ds.derived || []).length) continue;
+    for (const sp of specs) { try { await post(`/api/datasets/${ds.id}/derived`, sp); changed = true; } catch { /* 파일이 바뀌어 만들 수 없으면 건너뜀 */ } }
+  }
+  return changed ? (await api('/api/datasets')).datasets : datasets;
+}
+const saveDerived = (ds) => { const all = store.get('derived', {}); if (ds.derived && ds.derived.length) all[ds.path] = ds.derived; else delete all[ds.path]; store.set('derived', all); };
+
+function persistMarkers(dsId) {
+  const ds = dsById(dsId); if (!ds) return;
+  const mc = store.get('markerCol', {}), sy = store.get('sync', {});
+  if (state.markerCol[dsId]) mc[ds.path] = state.markerCol[dsId]; else delete mc[ds.path];
+  const s = state.sync[dsId], ref = s && dsById(s.ref);
+  if (s && ref) sy[ds.path] = { refPath: ref.path, anchors: s.anchors }; else delete sy[ds.path];
+  store.set('markerCol', mc); store.set('sync', sy);
+}
+
+// 경로로 기억한 설정(마커 컬럼·시간 맞춤)과, 서버 재시작으로 끊겼던 시리즈를 파일이 다시 연결되는 순간 되돌린다.
+function hydrateByPath() {
+  const byPath = {}; state.datasets.forEach((d) => { if (!(d.path in byPath)) byPath[d.path] = d.id; });
+  const mc = store.get('markerCol', {}), sy = store.get('sync', {});
+  state.datasets.forEach((d) => {
+    if (!state.markerCol[d.id] && mc[d.path] && d.columns.includes(mc[d.path])) state.markerCol[d.id] = mc[d.path];
+    const sv = sy[d.path];
+    const anchors = sv && Array.isArray(sv.anchors) ? sv.anchors.filter((x) => x && Number.isFinite(+x.src) && Number.isFinite(+x.dst)).map((x) => ({ src: +x.src, dst: +x.dst, keep: !!x.keep, label: String(x.label || '') })) : [];
+    if (!state.sync[d.id] && anchors.length && byPath[sv.refPath]) state.sync[d.id] = { ref: byPath[sv.refPath], anchors };
+  });
+  state.charts.forEach((c) => {
+    c.orphans = (c.orphans || []).filter((o) => {
+      const id = byPath[o.path];
+      if (!id || !dsById(id).columns.includes(o.column)) return true;
+      const key = keyOf(id, o.column), { path, ...cfg } = o;
+      c.series[key] = { ...cfg, dataset_id: id }; ensureColor(key);
+      return false;
+    });
+  });
+}
+
 async function refreshDatasets() {
   const { datasets } = await api('/api/datasets');
-  state.datasets = datasets;
-  const ids = new Set(datasets.map((d) => d.id));
+  state.datasets = await replayDerived(datasets);
+  const ids = new Set(state.datasets.map((d) => d.id));
   state.hiddenDs.forEach((id) => { if (!ids.has(id)) state.hiddenDs.delete(id); });
+  Object.keys(state.markerCol).forEach((id) => { if (!ids.has(id)) delete state.markerCol[id]; });
+  Object.keys(state.sync).forEach((id) => { if (!ids.has(id) || !ids.has(state.sync[id].ref)) delete state.sync[id]; });
+  hydrateByPath();
   state.charts.forEach((c) => {
     Object.entries(c.series).forEach(([k, s]) => { if (!ids.has(s.dataset_id)) delete c.series[k]; });
   });
@@ -523,13 +615,16 @@ let grid = null, chartSeq = 0;
 const panelHTML = (c) => `
   <section class="card chart-card" data-chart="${c.id}">
     <div class="chart-head">
-      <span class="grip" title="끌어서 이동" aria-hidden="true">${icon('grip')}</span>
+      <span class="grip" role="button" tabindex="0" title="끌어서 이동 · 포커스 후 방향키로 이동, Shift+방향키로 크기 조절" aria-label="${esc(c.title)} 이동 (방향키: 이동, Shift+방향키: 크기 조절)">${icon('grip')}</span>
       <input class="chart-title" value="${esc(c.title)}" maxlength="40" aria-label="차트 이름" spellcheck="false" />
       <div class="chips" aria-label="이 차트의 시리즈"></div>
       <button type="button" class="btn add-series" title="이 차트를 대상으로 지정하고 왼쪽 필터로 이동">${icon('plus')}시리즈</button>
+      <button type="button" class="icon-btn chart-mk" aria-pressed="true" hidden title="마커 수직선 표시/숨김 (M)" aria-label="마커 수직선 표시/숨김">${icon('flag')}</button>
+      <button type="button" class="icon-btn chart-edit" title="시리즈 편집 · 이동/배율 · 기준선 (E)" aria-label="시리즈·기준선 편집">${icon('sliders')}</button>
+      <button type="button" class="icon-btn chart-csv" title="현재 구간을 CSV로 내보내기" aria-label="CSV 내보내기">${icon('download')}</button>
       <button type="button" class="icon-btn chart-reset" title="이 차트 전체 구간 보기" aria-label="이 차트 전체 구간 보기">${icon('reset')}</button>
-      <button type="button" class="icon-btn chart-dup" title="차트 복제" aria-label="차트 복제">${icon('copy')}</button>
-      <button type="button" class="icon-btn chart-del" title="차트 삭제" aria-label="차트 삭제">${icon('x')}</button>
+      <button type="button" class="icon-btn chart-dup" title="차트 복제 (D)" aria-label="차트 복제">${icon('copy')}</button>
+      <button type="button" class="icon-btn chart-del" title="차트 삭제 (Ctrl+Z로 되돌리기)" aria-label="차트 삭제">${icon('x')}</button>
     </div>
     <div class="busy-bar" aria-hidden="true"></div>
     <div class="chart-body"><div class="plot"></div><div class="empty" hidden></div></div>
@@ -542,12 +637,13 @@ function nextTitle() {
   return `차트 ${n}`;
 }
 
-function addChart({ title, series, pos, activate = true } = {}) {
-  const c = { id: 'c' + (++chartSeq), title: title || nextTitle(), series: series || {}, xMin: null, xMax: null, xType: null, fullSpan: null, statRows: [] };
+function addChart({ title, series, pos, activate = true, opts, hlines, spans, mk, orphans } = {}) {
+  const c = { id: 'c' + (++chartSeq), title: title || nextTitle(), series: series || {}, xMin: null, xMax: null, xType: null, fullSpan: null, statRows: [],
+    opts: { ...defaultOpts(), ...(opts || {}) }, hlines: hlines || [], spans: spans || [], mk: mk !== false, orphans: orphans || [], _marks: [] };
   state.charts.push(c);
-  const opts = { id: c.id, w: pos?.w ?? (state.charts.length === 1 ? 12 : 6), h: pos?.h ?? DEF_H, content: panelHTML(c) };
-  if (pos && Number.isFinite(pos.x) && Number.isFinite(pos.y)) { opts.x = pos.x; opts.y = pos.y; }
-  c.el = grid.addWidget(opts);
+  const wopts = { id: c.id, w: pos?.w ?? (state.charts.length === 1 ? 12 : 6), h: pos?.h ?? DEF_H, content: panelHTML(c) };
+  if (pos && Number.isFinite(pos.x) && Number.isFinite(pos.y)) { wopts.x = pos.x; wopts.y = pos.y; }
+  c.el = grid.addWidget(wopts);
   c.card = $('.chart-card', c.el); c.plot = $('.plot', c.el); c.empty = $('.empty', c.el);
   c.foot = $('.chart-foot', c.el); c.chips = $('.chips', c.el);
   plotRO.observe(c.plot);
@@ -558,9 +654,14 @@ function addChart({ title, series, pos, activate = true } = {}) {
   return c;
 }
 
-function removeChart(id) {
+function removeChart(id, { undoable = true } = {}) {
   if (state.charts.length <= 1) return;
   const c = chartById(id); if (!c) return;
+  if (undoable) {
+    const n = c.el.gridstackNode || {};
+    state.undo.push({ title: c.title, series: JSON.parse(JSON.stringify(c.series)), opts: { ...c.opts }, hlines: [...c.hlines], spans: [...c.spans], mk: c.mk, orphans: [...c.orphans], pos: { x: n.x, y: n.y, w: n.w, h: n.h } });
+    if (state.undo.length > 8) state.undo.shift();
+  }
   inflight['explorer:' + id]?.abort();
   plotRO.unobserve(c.plot); Plotly.purge(c.plot);
   grid.removeWidget(c.el);
@@ -568,12 +669,19 @@ function removeChart(id) {
   pruneColors();
   if (state.activeId === id) { state.activeId = null; setActive(state.charts[0].id); }
   renderTargetSelect(); updateChartButtons(); syncAllRows(); refreshActiveUI(); renderStatsTable(); saveDash();
+  if (undoable) toast(`“${c.title}” 차트를 삭제했습니다.`, 'info', 8000, { label: '되돌리기', fn: undoRemove });
+}
+function undoRemove() {
+  const snap = state.undo.pop(); if (!snap) { toast('되돌릴 삭제가 없습니다.'); return; }
+  const c = addChart({ ...snap, pos: snap.pos });
+  scheduleRender([c.id]); toast(`“${c.title}” 차트를 되돌렸습니다.`, 'success');
 }
 
 function duplicateChart(id) {
   const c = chartById(id); if (!c) return;
   const n = c.el.gridstackNode || {};
-  const copy = addChart({ title: `${c.title} (복사)`.slice(0, 40), series: JSON.parse(JSON.stringify(c.series)), pos: { w: n.w, h: n.h } });
+  const copy = addChart({ title: `${c.title} (복사)`.slice(0, 40), series: JSON.parse(JSON.stringify(c.series)), pos: { w: n.w, h: n.h },
+    opts: { ...c.opts }, hlines: [...c.hlines], spans: [...c.spans], mk: c.mk });
   copy.xMin = c.xMin; copy.xMax = c.xMax;
   scheduleRender([copy.id]);
 }
@@ -582,8 +690,9 @@ function setActive(id) {
   if (state.activeId === id || !chartById(id)) return;
   state.activeId = id;
   state.charts.forEach((c) => c.card.classList.toggle('active', c.id === id));
-  renderTargetSelect(); syncAllRows(); refreshActiveUI(); updateScope();
+  renderTargetSelect(); syncAllRows(); refreshActiveUI(); updateScope(); loadOptsToUI();
   if (state.activeTab !== 'explorer') renderActiveTab();
+  if (typeof drawer !== 'undefined' && drawer.kind === 'chart') openDrawer('chart', { id, tab: drawer.arg.tab });
   saveDash();
 }
 
@@ -592,16 +701,21 @@ function renderTargetSelect() {
   sel.innerHTML = state.charts.map((c) => `<option value="${c.id}">${esc(c.title)}</option>`).join('');
   if (state.activeId) sel.value = state.activeId;
 }
-const updateScope = () => $$('.scope').forEach((el) => { el.textContent = activeChart() ? `대상: ${activeChart().title}` : ''; });
+const updateScope = () => { $$('.scope').forEach((el) => { el.textContent = activeChart() ? `대상: ${activeChart().title}` : ''; }); const o = $('#optScope'); if (o) o.textContent = activeChart() ? `대상 차트: ${activeChart().title}` : ''; };
 const updateChartButtons = () => state.charts.forEach((c) => { $('.chart-del', c.el).disabled = state.charts.length <= 1; });
 
 function renderChips(c) {
   if (!c.chips) return;
-  c.chips.innerHTML = Object.entries(c.series).map(([key, s]) => {
+  const entries = Object.entries(c.series);
+  c.chips.dataset.n = entries.length;
+  const anyMarker = entries.some(([, s]) => state.markerCol[s.dataset_id] && !state.hiddenDs.has(s.dataset_id));
+  const mkBtn = $('.chart-mk', c.el); if (mkBtn) { mkBtn.hidden = !anyMarker; mkBtn.setAttribute('aria-pressed', String(c.mk)); }
+  c.chips.innerHTML = (entries.length ? `<button type="button" class="chips-sum" data-act="edit" title="시리즈 편집">시리즈 ${entries.length}개</button>` : '') + entries.map(([key, s]) => {
     const ds = dsById(s.dataset_id), off = !ds || state.hiddenDs.has(s.dataset_id);
-    const dup = Object.values(c.series).filter((x) => x.column === s.column).length > 1;
-    return `<span class="chip-s${off ? ' off' : ''}" style="--c:var(--s${(colorIdx(key) % 8) + 1})" title="${esc((ds ? ds.name : '?') + ' · ' + s.column)}${off ? ' (데이터셋 표시 꺼짐)' : ''}">
-      <i class="sw" aria-hidden="true"></i><span class="cn">${esc(s.column)}${dup && ds ? ` <small>${esc(shortName(ds.name))}</small>` : ''}</span>
+    const dup = entries.filter(([, x]) => x.column === s.column).length > 1;
+    const tags = (state.sync[s.dataset_id] ? '<em class="tag on" title="마커 기준 시간 맞춤 적용 중">정렬</em>' : '') + (hasXf(s) ? '<em class="tag on" title="이동/배율 적용 중">변환</em>' : '');
+    return `<span class="chip-s${off ? ' off' : ''}" style="--c:${s.color || `var(--s${(colorIdx(key) % 8) + 1})`}" title="${esc((ds ? ds.name : '?') + ' · ' + s.column)}${off ? ' (데이터셋 표시 꺼짐)' : ''}">
+      <i class="sw" aria-hidden="true"></i><button type="button" class="chip-edit cn" data-key="${esc(key)}" aria-label="${esc(s.column)} 편집">${esc(s.column)}${dup && ds ? ` <small>${esc(shortName(ds.name))}</small>` : ''}${tags}</button>
       <button type="button" class="chip-y" data-key="${esc(key)}" aria-label="${esc(s.column)}: ${s.yAxis === 'y2' ? '오른쪽(Y2)' : '왼쪽(Y1)'} 축, 누르면 전환">${s.yAxis.toUpperCase()}</button>
       <button type="button" class="chip-x" data-key="${esc(key)}" aria-label="${esc(s.column)} 제거"><span class="svg-x">${icon('x')}</span></button>
     </span>`;
@@ -609,35 +723,73 @@ function renderChips(c) {
 }
 
 /* 레이아웃/선택 상태를 브라우저에 저장. 데이터셋은 id가 서버 재시작마다 바뀌므로 파일 경로로 기억한다. */
-let saveT;
-const saveDash = () => { clearTimeout(saveT); saveT = setTimeout(doSave, 250); };
-function doSave() {
-  store.set('dash', {
+const num = (v, d) => (v !== null && v !== '' && v !== undefined && Number.isFinite(+v) ? +v : d);
+function cleanCfg(s) {          // 저장 파일/가져온 JSON을 믿지 않고 값을 다시 검증한다
+  const o = { column: String(s.column), yAxis: s.yAxis === 'y2' ? 'y2' : 'y1' };
+  if (typeof s.color === 'string' && /^#[0-9a-f]{6}$/i.test(s.color)) o.color = s.color;
+  if (num(s.width, 0) > 0) o.width = Math.min(6, num(s.width, 0));
+  if (num(s.xshift, 0)) o.xshift = num(s.xshift, 0);
+  if (num(s.xscale, 1) > 0 && num(s.xscale, 1) !== 1) o.xscale = num(s.xscale, 1);
+  if (num(s.yscale, 1) !== 1) o.yscale = num(s.yscale, 1);
+  if (num(s.yoffset, 0)) o.yoffset = num(s.yoffset, 0);
+  return o;
+}
+function cleanOpts(o) {
+  const d = defaultOpts(), r = { ...d };
+  if (!o) return r;
+  if (['raw', 'minmax', 'zscore'].includes(o.norm)) r.norm = o.norm;
+  if (['none', 'sma', 'ema'].includes(o.smooth)) r.smooth = o.smooth;
+  r.smoothWin = Math.min(500, Math.max(2, num(o.smoothWin, d.smoothWin)));
+  r.anom = !!o.anom;
+  if (['zscore', 'iqr'].includes(o.anomMethod)) r.anomMethod = o.anomMethod;
+  r.anomThresh = Math.min(10, Math.max(1, num(o.anomThresh, d.anomThresh)));
+  if ([500, 1000, 2000].includes(+o.buckets)) r.buckets = +o.buckets;
+  return r;
+}
+function dashSnapshot() {
+  return {
     active: state.charts.findIndex((c) => c.id === state.activeId),
     hidden: [...state.hiddenDs].map((id) => dsById(id)?.path).filter(Boolean),
     charts: state.charts.map((c) => {
       const n = c.el?.gridstackNode || {};
-      return { title: c.title, x: n.x, y: n.y, w: n.w, h: n.h,
-        series: Object.values(c.series).map((s) => ({ path: dsById(s.dataset_id)?.path, column: s.column, yAxis: s.yAxis })).filter((s) => s.path) };
+      const cur = Object.values(c.series).map((s) => { const { dataset_id, ...cfg } = s; return { ...cfg, path: dsById(dataset_id)?.path }; }).filter((s) => s.path);
+      return { title: c.title, x: n.x, y: n.y, w: n.w, h: n.h, opts: c.opts, hlines: c.hlines, spans: c.spans, mk: c.mk, series: [...cur, ...(c.orphans || [])] };
     }),
-  });
+  };
 }
-function restoreDash() {
-  const d = store.get('dash', null), byPath = {};
+let saveT;
+const saveDash = () => { clearTimeout(saveT); saveT = setTimeout(() => store.set('dash', dashSnapshot()), 250); };
+
+function clearCharts() {
+  state.charts.forEach((c) => { inflight['explorer:' + c.id]?.abort(); plotRO.unobserve(c.plot); Plotly.purge(c.plot); });
+  grid.removeAll(); state.charts = []; state.activeId = null;
+}
+function applyDash(d, { replace = false } = {}) {
+  if (replace) clearCharts();
+  const byPath = {};
   state.datasets.forEach((ds) => { if (!(ds.path in byPath)) byPath[ds.path] = ds.id; });
   if (d && Array.isArray(d.charts) && d.charts.length) {
-    d.charts.forEach((sc) => {
-      const series = {};
-      (sc.series || []).forEach((s) => {
-        const id = byPath[s.path]; if (!id || !dsById(id).columns.includes(s.column)) return;
-        series[keyOf(id, s.column)] = { dataset_id: id, column: s.column, yAxis: s.yAxis === 'y2' ? 'y2' : 'y1' };
+    d.charts.slice(0, 24).forEach((sc) => {
+      const series = {}, orphans = [];
+      (Array.isArray(sc.series) ? sc.series : []).forEach((s) => {
+        if (!s || typeof s.path !== 'string' || typeof s.column !== 'string') return;
+        const cfg = cleanCfg(s), id = byPath[s.path];
+        if (!id || !dsById(id).columns.includes(s.column)) { orphans.push({ ...cfg, path: s.path }); return; }   // 파일이 아직 연결되지 않음: 보관했다가 연결되면 복원
+        series[keyOf(id, s.column)] = { ...cfg, dataset_id: id };
       });
-      addChart({ title: sc.title, series, activate: false, pos: Number.isFinite(sc.w) ? { x: sc.x, y: sc.y, w: sc.w, h: sc.h } : null });
+      const clean = (arr, f) => (Array.isArray(arr) ? arr.map(f).filter(Boolean).slice(0, 50) : []);
+      addChart({
+        title: typeof sc.title === 'string' ? sc.title.slice(0, 40) : undefined, series, orphans, activate: false, opts: cleanOpts(sc.opts), mk: sc.mk !== false,
+        hlines: clean(sc.hlines, (h) => (Number.isFinite(+h.y) ? { y: +h.y, label: String(h.label || '').slice(0, 40) } : null)),
+        spans: clean(sc.spans, (h) => (Number.isFinite(+h.x0) && Number.isFinite(+h.x1) ? { x0: +h.x0, x1: +h.x1, label: String(h.label || '').slice(0, 40) } : null)),
+        pos: Number.isFinite(sc.w) ? { x: sc.x, y: sc.y, w: sc.w, h: sc.h } : null,
+      });
     });
     (d.hidden || []).forEach((p) => { if (byPath[p]) state.hiddenDs.add(byPath[p]); });
     setActive((state.charts[d.active] || state.charts[0]).id);
   } else addChart({ pos: { w: 12, h: DEF_H } });
 }
+const restoreDash = () => applyDash(store.get('dash', null));
 
 function initDashboard() {
   GridStack.renderCB = (el, w) => { el.innerHTML = w.content || ''; };   // 패널 HTML은 panelHTML()이 이스케이프해서 만든다
@@ -659,9 +811,19 @@ function initDashboard() {
     const x = e.target.closest('.chip-x'), y = e.target.closest('.chip-y');
     if (x) {
       delete c.series[x.dataset.key]; pruneColors(); renderChips(c); syncRow(x.dataset.key); refreshActiveUI(); scheduleRender([c.id]); saveDash();
+      refreshDrawer('chart', c.id);
     } else if (y) {
       const s = c.series[y.dataset.key]; if (!s) return;
       s.yAxis = s.yAxis === 'y1' ? 'y2' : 'y1'; renderChips(c); if (c.id === state.activeId) syncRow(y.dataset.key); scheduleRender([c.id]); saveDash();
+      refreshDrawer('chart', c.id);
+    } else if (e.target.closest('.chip-edit')) {
+      openDrawer('chart', { id: c.id, tab: 'series', key: e.target.closest('.chip-edit').dataset.key });
+    } else if (e.target.closest('.chips-sum, .chart-edit')) {
+      openDrawer('chart', { id: c.id, tab: 'series' });
+    } else if (e.target.closest('.chart-mk')) {
+      c.mk = !c.mk; renderChips(c); scheduleRender([c.id]); saveDash();
+    } else if (e.target.closest('.chart-csv')) {
+      exportCsv(c);
     } else if (e.target.closest('.add-series')) {
       setActive(c.id); sidebarApi.open(); sidebarApi.openSection('datasets'); $('#globalFilter').focus();
     } else if (e.target.closest('.chart-dup')) duplicateChart(c.id);
@@ -673,6 +835,16 @@ function initDashboard() {
     const c = chartById(cardOf(t).dataset.chart);
     c.title = t.value.trim() || c.title;
     renderTargetSelect(); updateScope(); renderStatsTable(); saveDash();
+  });
+  root.addEventListener('keydown', (e) => {      // 손잡이에 포커스를 두고 방향키: 이동, Shift+방향키: 크기 조절
+    const g = e.target.closest('.grip'); if (!g || !e.key.startsWith('Arrow')) return;
+    const c = chartById(cardOf(g).dataset.chart), n = c && c.el.gridstackNode; if (!n) return;
+    e.preventDefault();
+    const [dx, dy] = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
+    const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+    let { x, y, w, h } = n;
+    if (e.shiftKey) { w = clamp(w + dx, 2, 12 - x); h = Math.max(3, h + dy); } else { x = clamp(x + dx, 0, 12 - w); y = Math.max(0, y + dy); }
+    grid.update(c.el, { x, y, w, h }); saveDash();
   });
   root.addEventListener('focusout', (e) => {          // 비워 둔 채 나가면 이름 복원
     const t = e.target.closest('.chart-title'); if (t && !t.value.trim()) t.value = chartById(cardOf(t).dataset.chart).title;
@@ -745,20 +917,20 @@ async function renderChart(c) {
   if (!c.plot || !c.plot.isConnected) return;
   const specs = chartSpecs(c);
   if (!specs.length) {
-    Plotly.purge(c.plot); c.plot.hidden = true;
+    Plotly.purge(c.plot); c.plot.hidden = true; c._marks = [];
     showEmpty(c.empty, !state.datasets.length ? 'nodata' : Object.keys(c.series).length ? 'allhidden' : 'noseries');
     c.statRows = []; c.foot.textContent = ''; c.fullSpan = null; setBusy(c.card, false); renderStatsTable(); return;
   }
   c.empty.hidden = true; c.plot.hidden = false;
-  const ac = guarded('explorer:' + c.id); setBusy(c.card, true);
+  const o = c.opts, ac = guarded('explorer:' + c.id); setBusy(c.card, true);
   const t0 = performance.now();
   let data;
   try {
     data = await post('/api/query/timeseries', {
-      series: specs, x_min: c.xMin, x_max: c.xMax,
-      max_buckets: Number($('#selBuckets').value), normalization: $('#selNorm').value,
-      smoothing: $('#selSmooth').value, smoothing_window: Number($('#inpSmoothWin').value) || 15,
-      anomaly_enabled: $('#chkAnom').checked, anomaly_method: $('#selAnomMethod').value, anomaly_threshold: Number($('#inpAnomThresh').value) || 3,
+      series: specs, x_min: c.xMin, x_max: c.xMax, max_buckets: o.buckets, normalization: o.norm,
+      smoothing: o.smooth, smoothing_window: o.smoothWin,
+      anomaly_enabled: o.anom, anomaly_method: o.anomMethod, anomaly_threshold: o.anomThresh,
+      marker_columns: markerColsFor(specs),
     }, ac.signal);
   } catch (e) { if (e.name !== 'AbortError') { setBusy(c.card, false); toast(`${c.title}: ${e.message}`, 'error'); } return; }
   if (ac.signal.aborted) return;
@@ -767,50 +939,116 @@ async function renderChart(c) {
   if (c.id === state.activeId) state.lastAnomalies = data.top_anomalies || [];
 
   const isDt = data.series.length ? data.series[0].x_type === 'datetime' : false;
-  c.xType = isDt ? 'datetime' : 'other';
+  c.xType = isDt ? 'datetime' : 'other'; c._isDt = isDt;
   const toX = (arr, type) => (type === 'datetime' ? arr.map(toPlotlyX) : arr);
+  const toXv = (v) => (isDt ? toPlotlyX(v) : v);
   const traces = []; let hasY2 = false, origin = 0, drawn = 0, anomalies = 0, lo = Infinity, hi = -Infinity;
+  const marks = [];
 
   data.series.forEach((s) => {
     const key = keyOf(s.dataset_id, s.column), cfg = c.series[key];
-    const color = seriesColor(colorIdx(key)), y2 = cfg && cfg.yAxis === 'y2';
+    const color = sColor(key, cfg), y2 = cfg && cfg.yAxis === 'y2';
     if (y2) hasY2 = true;
     origin += s.total_points; drawn += s.returned_points; anomalies += s.anomaly_total || 0;
     if (s.x.length) { lo = Math.min(lo, s.x[0]); hi = Math.max(hi, s.x[s.x.length - 1]); }
-    traces.push({ type: 'scattergl', mode: 'lines', name: `${s.dataset_name} · ${s.column}${y2 ? '  [Y2]' : ''}`, x: toX(s.x, s.x_type), y: s.y, yaxis: y2 ? 'y2' : 'y', line: { color, width: 1.6 } });
+    if (s.markers) s.markers.x.forEach((x, i) => marks.push({ x, label: s.markers.label[i] }));
+    traces.push({ type: 'scattergl', mode: 'lines', name: `${s.dataset_name} · ${s.column}${y2 ? '  [Y2]' : ''}`, x: toX(s.x, s.x_type), y: s.y, yaxis: y2 ? 'y2' : 'y', line: { color, width: (cfg && cfg.width) || 1.6 } });
     if (s.anomalies_x && s.anomalies_x.length) {
       traces.push({ type: 'scattergl', mode: 'markers', name: `${s.column} 이상치 (${s.anomaly_total})`, x: toX(s.anomalies_x, s.x_type), y: s.anomalies_y, yaxis: y2 ? 'y2' : 'y', marker: { color: css('--danger'), size: 9, symbol: 'circle-open', line: { width: 2, color: css('--danger') } } });
     }
   });
   if (c.xMin === null && Number.isFinite(hi - lo)) c.fullSpan = hi - lo;
+  c._marks = marks;
+
+  // 마커: 위쪽 가장자리의 다이아몬드(툴팁은 마우스 위치로 직접 계산) + 켜고 끌 수 있는 수직선. 0~1 고정 보조축에 그려 Y 스케일과 무관하다.
+  const mx = toX(marks.map((m) => m.x), isDt ? 'datetime' : 'n');
+  if (marks.length) {
+    const mcolor = css('--accent');
+    if (c.mk) {
+      const lx = [], ly = []; mx.forEach((x) => { lx.push(x, x, null); ly.push(0, 1, null); });
+      traces.push({ type: 'scatter', mode: 'lines', x: lx, y: ly, yaxis: 'y9', line: { color: mcolor, width: 1, dash: 'dot' }, hoverinfo: 'skip', showlegend: false });
+    }
+    traces.push({ type: 'scatter', mode: 'markers', x: mx, y: mx.map(() => 0.985), yaxis: 'y9', marker: { symbol: 'diamond', size: 8, color: mcolor }, hoverinfo: 'skip', showlegend: false });
+  }
+
+  // 기준선 · 구간 음영
+  const shapes = [], annotations = [];
+  c.hlines.forEach((h) => {
+    shapes.push({ type: 'line', xref: 'paper', x0: 0, x1: 1, yref: 'y', y0: h.y, y1: h.y, line: { color: css('--danger'), width: 1.2, dash: 'dash' } });
+    if (h.label) annotations.push({ xref: 'paper', x: 1, xanchor: 'right', yref: 'y', y: h.y, yanchor: 'bottom', text: esc(h.label), showarrow: false, font: { size: 10, color: css('--danger') } });
+  });
+  c.spans.forEach((sp) => {
+    shapes.push({ type: 'rect', xref: 'x', x0: toXv(sp.x0), x1: toXv(sp.x1), yref: 'paper', y0: 0, y1: 1, fillcolor: css('--accent'), opacity: 0.14, line: { width: 0 }, layer: 'below' });
+    if (sp.label) annotations.push({ xref: 'x', x: toXv(sp.x0), xanchor: 'left', yref: 'paper', y: 0, yanchor: 'bottom', text: esc(sp.label), showarrow: false, font: { size: 10, color: css('--text-2') } });
+  });
+  const labelMarks = c.mk && marks.length > 0 && marks.length <= 8;
+  if (labelMarks) marks.forEach((m, i) => annotations.push({ xref: 'x', x: mx[i], xanchor: 'left', yref: 'paper', y: 1, yanchor: 'bottom', yshift: (i % 2) * 12, text: esc(String(m.label).slice(0, 28)), showarrow: false, font: { size: 10, color: css('--text-2') } }));   // 가까운 마커 라벨이 겹치지 않게 엇갈려 배치
 
   const base = plotBase();
-  const normLabel = { raw: '', minmax: 'Min-Max 정규화 (0~1)', zscore: 'Z-Score' }[$('#selNorm').value];
+  const normLabel = { raw: '', minmax: 'Min-Max 정규화 (0~1)', zscore: 'Z-Score' }[o.norm];
   const rangeSet = c.xMin !== null && c.xMax !== null;
   const layout = {
     paper_bgcolor: base.paper_bgcolor, plot_bgcolor: base.plot_bgcolor, font: base.font, hoverlabel: base.hoverlabel, modebar: base.modebar,
     hovermode: 'x unified', dragmode: 'zoom', showlegend: false,        // 이름·색·축은 패널 머리의 칩이 대신 보여준다
-    margin: { l: 56, r: hasY2 ? 56 : 16, t: 14, b: 40 },
-    xaxis: { ...base.axis, type: isDt ? 'date' : 'linear', ...(rangeSet ? { range: [isDt ? toPlotlyX(c.xMin) : c.xMin, isDt ? toPlotlyX(c.xMax) : c.xMax], autorange: false } : { autorange: true }) },
+    margin: { l: 56, r: hasY2 ? 56 : 16, t: labelMarks ? (marks.length > 1 ? 38 : 26) : 14, b: 40 },
+    shapes, annotations,
+    xaxis: { ...base.axis, type: isDt ? 'date' : 'linear', ...(rangeSet ? { range: [toXv(c.xMin), toXv(c.xMax)], autorange: false } : { autorange: true }) },
     yaxis: { ...base.axis, title: { text: normLabel || (hasY2 ? 'Y1' : ''), font: { color: css('--text-2') } } },
     ...(hasY2 ? { yaxis2: { ...base.axis, overlaying: 'y', side: 'right', showgrid: false, title: { text: normLabel || 'Y2', font: { color: css('--text-2') } } } } : {}),
+    ...(marks.length ? { yaxis9: { overlaying: 'y', range: [0, 1], visible: false, fixedrange: true } } : {}),
   };
 
   c._suppress = true;
   await Plotly.react(c.plot, traces, layout, PLOT_CFG);
   c._suppress = false;
-  bindZoom(c);
+  bindZoom(c); bindMarkerTip(c);
 
   const rangeTxt = rangeSet ? `${fmtX(c.xMin, isDt ? 'datetime' : 'n')} ~ ${fmtX(c.xMax, isDt ? 'datetime' : 'n')}` : '전체 구간';
-  c.foot.textContent = `${rangeTxt} · 원본 ${origin.toLocaleString()} → 표시 ${drawn.toLocaleString()} 포인트${anomalies ? ` · 이상치 ${anomalies.toLocaleString()}` : ''} · ${elapsed}ms`;
-  c.statRows = data.series.filter((s) => s.stats).map((s) => ({ label: `${s.dataset_name} · ${s.column}`, ci: colorIdx(keyOf(s.dataset_id, s.column)), st: s.stats }));
+  c.foot.textContent = `${rangeTxt} · 원본 ${origin.toLocaleString()} → 표시 ${drawn.toLocaleString()} 포인트${anomalies ? ` · 이상치 ${anomalies.toLocaleString()}` : ''}${marks.length ? ` · 마커 ${marks.length}` : ''} · ${elapsed}ms`;
+  c.statRows = data.series.filter((s) => s.stats).map((s) => { const key = keyOf(s.dataset_id, s.column); return { label: `${s.dataset_name} · ${s.column}`, color: sColor(key, c.series[key]), st: s.stats }; });
   renderStatsTable();
+}
+
+// 마커 툴팁: 수직선 위 어디든(±6px) 마우스를 올리면 그 문자열을 보여준다. hovermode와 무관하게 동작한다.
+function bindMarkerTip(c) {
+  if (c._tipBound) return;
+  c._tipBound = true;
+  const body = c.plot.parentElement, tip = document.createElement('div');
+  tip.className = 'mk-tip'; tip.hidden = true; body.append(tip);
+  c.plot.addEventListener('mouseleave', () => { tip.hidden = true; });
+  c.plot.addEventListener('mousemove', (e) => {
+    const xa = c.plot._fullLayout && c.plot._fullLayout.xaxis;
+    if (!xa || !c._marks.length || e.buttons) { tip.hidden = true; return; }
+    const r = c.plot.getBoundingClientRect(), px = e.clientX - r.left - xa._offset;
+    if (px < -4 || px > xa._length + 4) { tip.hidden = true; return; }
+    const hits = c._marks.filter((m) => Math.abs(xa.l2p(m.x) - px) <= 6).slice(0, 4);
+    if (!hits.length) { tip.hidden = true; return; }
+    tip.innerHTML = hits.map((m) => `<b>${esc(m.label)}</b><span>${esc(fmtX(m.x, c._isDt ? 'datetime' : 'n'))}</span>`).join('');
+    const br = body.getBoundingClientRect();
+    tip.style.left = Math.min(e.clientX - br.left + 14, br.width - 200) + 'px'; tip.style.top = (e.clientY - br.top + 14) + 'px';
+    tip.hidden = false;
+  });
+}
+
+async function exportCsv(c) {
+  const specs = chartSpecs(c);
+  if (!specs.length) { toast('내보낼 시리즈가 없습니다.', 'error'); return; }
+  try {
+    const res = await fetch('/api/export/csv', { method: 'POST', headers: JSON_H, body: JSON.stringify({ series: specs, x_min: c.xMin, x_max: c.xMax }) });
+    if (!res.ok) { let d = null; try { d = await res.json(); } catch { /* 본문 없음 */ } throw new Error(errText(d) || `내보내기 실패 (${res.status})`); }
+    downloadBlob(await res.blob(), `${c.title.replace(/[\\/:*?"<>|]/g, '_')}.csv`);
+    toast(`CSV로 내보냈습니다 (현재 구간의 원본 행, 시간 맞춤·이동·배율 반영): ${c.title}`, 'success');
+  } catch (e) { toast(e.message, 'error'); }
+}
+function downloadBlob(blob, name) {
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
 }
 
 function renderStatsTable() {
   const rows = state.charts.flatMap((c) => c.statRows.map((r) => ({ ...r, chart: c.title })));
   $('#statsBody').innerHTML = rows.length ? rows.map((r) => `<tr>
-      <td><span class="name-cell"><span class="sw" style="background:${seriesColor(r.ci)};border-color:transparent"></span>${esc(r.chart)} · ${esc(r.label)}</span></td>
+      <td><span class="name-cell"><span class="sw" style="background:${r.color};border-color:transparent"></span>${esc(r.chart)} · ${esc(r.label)}</span></td>
       <td>${r.st.count.toLocaleString()}</td><td>${fmtNum(r.st.mean)}</td><td>${fmtNum(r.st.std)}</td><td>${fmtNum(r.st.min)}</td>
       <td>${fmtNum(r.st.p50)}</td><td>${fmtNum(r.st.p95)}</td><td>${fmtNum(r.st.p99)}</td><td>${fmtNum(r.st.max)}</td>
       <td class="${r.st.anomalies ? 'danger' : ''}">${r.st.anomalies.toLocaleString()}</td></tr>`).join('')
@@ -839,12 +1077,13 @@ function bindZoom(c) {
 
 /* ─────────────── 탭 2: 분포 · 이상치 ─────────────── */
 async function fetchAnomalies() {
-  if (!$('#chkAnom').checked || !getActiveSpecs().length) { state.lastAnomalies = []; return; }
+  const o = activeChart() && activeChart().opts;
+  if (!o || !o.anom || !getActiveSpecs().length) { state.lastAnomalies = []; return; }
   const ac = guarded('anom');
   try {
     const d = await post('/api/query/timeseries', {
       series: getActiveSpecs(), ...rangeOf(), max_buckets: 100,
-      anomaly_enabled: true, anomaly_method: $('#selAnomMethod').value, anomaly_threshold: Number($('#inpAnomThresh').value) || 3, normalization: $('#selNorm').value,
+      anomaly_enabled: true, anomaly_method: o.anomMethod, anomaly_threshold: o.anomThresh, normalization: o.norm,
     }, ac.signal);
     state.lastAnomalies = d.top_anomalies || [];
   } catch (e) { if (e.name !== 'AbortError') toast(e.message, 'error'); }
@@ -876,7 +1115,7 @@ async function renderDistribution() {
     const k = i + 1, sfx = k === 1 ? '' : String(k);
     layout['xaxis' + sfx] = { ...base.axis }; layout['yaxis' + sfx] = { ...base.axis, title: { text: '행 수', font: { color: css('--text-2') } } };
     layout.annotations.push({ text: esc(d.label), xref: `x${sfx} domain`, yref: `y${sfx} domain`, x: 0, y: 1, xanchor: 'left', yanchor: 'bottom', yshift: 6, showarrow: false, font: { color: css('--text'), size: 12 } });
-    return { type: 'bar', name: d.label, x: d.centers, y: d.counts, xaxis: 'x' + sfx, yaxis: 'y' + sfx, marker: { color: seriesColor(colorForLabel(d.label, i)) } };
+    return { type: 'bar', name: d.label, x: d.centers, y: d.counts, xaxis: 'x' + sfx, yaxis: 'y' + sfx, marker: { color: colorForLabel(d.label, i) } };
   });
   await Plotly.react(chart, traces, layout, PLOT_CFG);
   Plotly.Plots.resize(chart);
@@ -888,7 +1127,7 @@ async function renderDistribution() {
 function renderAnomalyTable() {
   const body = $('#anomBody');
   if (!state.lastAnomalies.length) {
-    body.innerHTML = `<tr><td colspan="5" class="empty-cell">${$('#chkAnom').checked ? '이 구간에서 탐지된 이상치가 없습니다.' : '왼쪽 옵션에서 “이상치 자동 탐지”를 켜면 여기에 심각도 순으로 표시됩니다.'}</td></tr>`;
+    body.innerHTML = `<tr><td colspan="5" class="empty-cell">${activeChart() && activeChart().opts.anom ? '이 구간에서 탐지된 이상치가 없습니다.' : '왼쪽 옵션에서 “이상치 자동 탐지”를 켜면 여기에 심각도 순으로 표시됩니다.'}</td></tr>`;
     return;
   }
   body.innerHTML = state.lastAnomalies.map((a, i) => `
@@ -950,7 +1189,7 @@ async function renderFFT() {
 
   const base = plotBase(), spectra = res.spectra;
   if (!spectra.length) { Plotly.purge(chart); chart.hidden = true; $('#emptyFft').innerHTML = '<h4>스펙트럼을 계산할 수 없습니다</h4><p>유효한 데이터가 16개 미만이거나 선택한 구간이 너무 짧습니다.</p>'; $('#emptyFft').hidden = false; $('#fftBody').innerHTML = ''; return; }
-  const traces = spectra.map((s, i) => ({ type: 'scatter', mode: 'lines', name: s.label, x: s.freqs, y: s.mags, line: { color: seriesColor(colorForLabel(s.label, i)), width: 1.6 } }));
+  const traces = spectra.map((s, i) => ({ type: 'scatter', mode: 'lines', name: s.label, x: s.freqs, y: s.mags, line: { color: colorForLabel(s.label, i), width: 1.6 } }));
   await Plotly.react(chart, traces, {
     paper_bgcolor: base.paper_bgcolor, plot_bgcolor: base.plot_bgcolor, font: base.font, hoverlabel: base.hoverlabel, modebar: base.modebar,
     margin: { l: 60, r: 20, t: 36, b: 48 }, hovermode: 'x unified', legend: { orientation: 'h', y: 1.1, font: base.legend.font },
@@ -1005,8 +1244,40 @@ async function registerPath() {
   try {
     const { dataset } = await withLoading($('#btnRegisterPath'), '연결 중…', () => post('/api/datasets/register-path', { path }));
     inp.value = '';
+    rememberPaths([path]);
     await refreshDatasets();
     toast(`연결됨: ${dataset.name} · ${dataset.row_count.toLocaleString()}행`, 'success');
+    suggestParquet(dataset);
+  } catch (e) { toast(e.message, 'error'); }
+}
+
+const rememberPaths = (paths) => store.set('recent', [...new Set([...paths, ...store.get('recent', [])])].slice(0, 12));
+function suggestParquet(ds) {
+  if (ds.format === 'CSV' && ds.row_count >= 500000) toast(`${ds.name}은(는) ${ds.row_count.toLocaleString()}행입니다. Parquet으로 한 번 변환하면 이후 조회가 훨씬 빨라집니다.`, 'info', 15000, { label: 'Parquet 변환', fn: () => convertToParquet(ds.id) });
+}
+// 변환하면 데이터셋 id가 바뀌므로 차트·표시·마커·시간 맞춤 설정을 새 id로 옮긴다.
+function remapDataset(oldId, newId) {
+  state.charts.forEach((c) => {
+    Object.entries(c.series).forEach(([k, s]) => {
+      if (s.dataset_id !== oldId) return;
+      const nk = keyOf(newId, s.column); delete c.series[k]; c.series[nk] = { ...s, dataset_id: newId };
+      if (state.colors[k] !== undefined) { state.colors[nk] = state.colors[k]; delete state.colors[k]; }
+    });
+  });
+  [state.hiddenDs, state.collapsedDs].forEach((set) => { if (set.delete(oldId)) set.add(newId); });
+  if (state.markerCol[oldId]) { state.markerCol[newId] = state.markerCol[oldId]; delete state.markerCol[oldId]; }
+  if (state.sync[oldId]) { state.sync[newId] = state.sync[oldId]; delete state.sync[oldId]; }
+  Object.values(state.sync).forEach((sy) => { if (sy.ref === oldId) sy.ref = newId; });
+}
+async function convertToParquet(id) {
+  const ds = dsById(id); if (!ds) return;
+  toast(`Parquet으로 변환하는 중… ${ds.name}`, 'info', 3000);
+  try {
+    const { dataset, replaced } = await post(`/api/datasets/${id}/to-parquet`, {});
+    remapDataset(replaced, dataset.id);
+    await refreshDatasets();
+    persistMarkers(dataset.id); saveDerived(dsById(dataset.id) || dataset); saveDash();
+    renderActiveTab(); toast(`변환 완료: ${dataset.name}`, 'success');
   } catch (e) { toast(e.message, 'error'); }
 }
 
@@ -1079,13 +1350,13 @@ async function loadSample() {
       const c = activeChart() || first;
       add(c, a, 'temp_c'); add(c, b, 'temp_c'); add(c, a, 'power_w', 'y2'); renderChips(c);
     }
-    $('#chkAnom').checked = true; syncOptionStates();
+    state.charts.forEach((c) => { c.opts.anom = true; }); loadOptsToUI();
     syncAllRows(); renderTargetSelect(); updateScope(); refreshActiveUI(); renderActiveTab(); saveDash();
     toast('샘플 데이터(20만 행 × 2)를 불러왔습니다.', 'success');
   } catch (e) { toast(e.message, 'error'); }
 }
 
-/* ─────────────── 옵션 ─────────────── */
+/* ─────────────── 옵션 (대상 차트별) ─────────────── */
 function syncOptionStates() {
   const sm = $('#selSmooth').value !== 'none', an = $('#chkAnom').checked, method = $('#selAnomMethod').value;
   $('#inpSmoothWin').disabled = !sm;
@@ -1094,10 +1365,30 @@ function syncOptionStates() {
     ? `평균에서 표준편차의 ${$('#inpAnomThresh').value || 3}배 이상 벗어난 값을 이상치로 봅니다.`
     : `Q1 − ${$('#inpAnomThresh').value || 3}×IQR 미만 또는 Q3 + ${$('#inpAnomThresh').value || 3}×IQR 초과를 이상치로 봅니다.`;
 }
+function loadOptsToUI() {
+  const c = activeChart(); if (!c) return;
+  const o = c.opts;
+  $('#selNorm').value = o.norm; $('#selSmooth').value = o.smooth; $('#inpSmoothWin').value = o.smoothWin;
+  $('#chkAnom').checked = o.anom; $('#selAnomMethod').value = o.anomMethod; $('#inpAnomThresh').value = o.anomThresh; $('#selBuckets').value = String(o.buckets);
+  syncOptionStates();
+}
+const readOpts = () => cleanOpts({
+  norm: $('#selNorm').value, smooth: $('#selSmooth').value, smoothWin: $('#inpSmoothWin').value, anom: $('#chkAnom').checked,
+  anomMethod: $('#selAnomMethod').value, anomThresh: $('#inpAnomThresh').value, buckets: $('#selBuckets').value,
+});
 function initOptions() {
   ['selNorm', 'selSmooth', 'inpSmoothWin', 'chkAnom', 'selAnomMethod', 'inpAnomThresh', 'selBuckets'].forEach((id) =>
-    $('#' + id).addEventListener('change', () => { syncOptionStates(); scheduleRender(); }));
+    $('#' + id).addEventListener('change', () => {
+      syncOptionStates();
+      const c = activeChart(); if (!c) return;
+      c.opts = readOpts(); scheduleRender([c.id]); saveDash();
+    }));
   $('#inpAnomThresh').addEventListener('input', syncOptionStates);
+  $('#btnOptAll').addEventListener('click', () => {
+    const c = activeChart(); if (!c) return;
+    state.charts.forEach((t) => { t.opts = { ...c.opts }; }); scheduleRender(); saveDash();
+    toast('이 옵션을 모든 차트에 적용했습니다.', 'success');
+  });
   syncOptionStates();
 }
 
@@ -1124,7 +1415,7 @@ function initTabs() {
 /* ─────────────── 시작 ─────────────── */
 async function init() {
   $$('[data-icon]').forEach((el) => { el.innerHTML = icon(el.dataset.icon); });
-  initThemeMenu(); initSidebar(); initResizeObserver(); initDashboard(); initDatasetList(); initUpload(); initOptions(); initTabs(); initPreview(); initAnomalyTable();
+  initThemeMenu(); initSidebar(); initResizeObserver(); initDashboard(); initDatasetList(); initUpload(); initOptions(); initTabs(); initPreview(); initAnomalyTable(); initTools();
   $('#btnRegisterPath').addEventListener('click', registerPath);
   $('#inputLocalPath').addEventListener('keydown', (e) => { if (e.key === 'Enter') registerPath(); });
   $('#btnSample').addEventListener('click', loadSample);

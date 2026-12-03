@@ -16,10 +16,11 @@
     })();
   </script>
   <link rel="stylesheet" href="/static/vendor/gridstack.min.css" />
-  <link rel="stylesheet" href="/static/style.css?v=0.3.0" />
+  <link rel="stylesheet" href="/static/style.css?v=0.4.0" />
   <script defer src="/static/vendor/plotly-2.35.2.min.js"></script>
   <script defer src="/static/vendor/gridstack-all.js"></script>
-  <script defer src="/static/app.js?v=0.3.0"></script>
+  <script defer src="/static/app.js?v=0.4.0"></script>
+  <script defer src="/static/tools.js?v=0.4.0"></script>
 </head>
 <body>
 
@@ -58,6 +59,7 @@
             <button id="btnRegisterPath" class="btn btn-primary" type="button">연결</button>
           </div>
           <p class="note">와일드카드(*)로 여러 파일을 하나의 데이터셋으로 묶을 수 있습니다.</p>
+          <button id="btnBrowse" class="btn wide" type="button" title="내 PC의 폴더를 탐색해 파일을 고릅니다 (복사 없이 연결). 최근 연결한 파일도 여기서 다시 연결할 수 있어요"><span data-icon="folder"></span>폴더에서 찾아보기 · 최근 파일</button>
 
           <div class="lbl" id="lblUpload">파일 업로드</div>
           <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-labelledby="lblUpload dzText">
@@ -93,6 +95,7 @@
       <section class="sec" data-sec="options">
         <h2 class="sec-h"><button class="sec-toggle" type="button" aria-expanded="true" aria-controls="sec-options"><span class="chev" data-icon="chevron"></span>전처리 · 분석 옵션</button></h2>
         <div class="sec-body" id="sec-options">
+          <p class="note opt-scope"><span id="optScope"></span> <button id="btnOptAll" class="link-btn" type="button">모든 차트에 적용</button></p>
           <div class="field">
             <label class="lbl" for="selNorm">정규화</label>
             <select id="selNorm" class="input">
@@ -175,9 +178,14 @@
               <button type="button" data-h="7">낮게</button><button type="button" data-h="10">보통</button><button type="button" data-h="14">높게</button>
             </div>
             <label class="check" title="한 차트를 확대/이동하면 시간축이 같은 다른 차트도 같은 구간으로 맞춥니다"><input id="chkSync" type="checkbox" /> <span>줌 연동</span></label>
+            <button id="btnRange" class="btn" type="button" title="시간 구간을 직접 입력하거나 북마크로 저장 (T)"><span data-icon="clock"></span>구간 · 북마크</button>
             <div class="spacer"></div>
-            <span class="meta hint-drag">머리를 끌어 이동 · 모서리를 끌어 크기 조절</span>
+            <span class="meta hint-drag">손잡이를 끌어 이동 · 모서리를 끌어 크기 조절</span>
             <button id="btnResetZoom" class="btn" type="button"><span data-icon="reset"></span>전체 구간 보기</button>
+            <button id="btnExport" class="icon-btn bordered" type="button" title="차트 배치·설정을 JSON 파일로 저장" aria-label="레이아웃 저장"><span data-icon="download"></span></button>
+            <button id="btnImport" class="icon-btn bordered" type="button" title="저장한 레이아웃 JSON 불러오기" aria-label="레이아웃 불러오기"><span data-icon="upload"></span></button>
+            <input id="fileImport" type="file" accept=".json,application/json" hidden />
+            <button id="btnHelp" class="icon-btn bordered" type="button" title="키보드 단축키 (?)" aria-label="키보드 단축키"><span data-icon="help"></span></button>
           </div>
 
           <div id="chartGrid" class="grid-stack"></div>
@@ -284,6 +292,21 @@
       </div>
     </main>
   </div>
+
+  <aside id="drawer" class="drawer" aria-labelledby="drawerTitle" hidden>
+    <div class="drawer-h"><h3 id="drawerTitle"></h3><button id="drawerClose" class="icon-btn" type="button" aria-label="서랍 닫기 (Esc)" title="닫기 (Esc)"><span data-icon="x"></span></button></div>
+    <div class="drawer-b" id="drawerBody"></div>
+  </aside>
+
+  <dialog id="dlgBrowse" class="dlg" aria-labelledby="bwTitle">
+    <div class="dlg-h"><h3 id="bwTitle">폴더에서 파일 선택</h3><button id="bwClose" class="icon-btn" type="button" aria-label="닫기"><span data-icon="x"></span></button></div>
+    <div class="dlg-b">
+      <div class="row"><button id="bwUp" class="btn" type="button" title="상위 폴더">↑ 위로</button><input id="bwPath" class="input mono" aria-label="현재 폴더 경로 (입력 후 Enter)" autocomplete="off" spellcheck="false" /></div>
+      <div id="bwRecent"></div>
+      <ul id="bwList" class="bw-list" aria-label="폴더 내용"></ul>
+    </div>
+    <div class="dlg-f"><span class="meta">파일을 복사하지 않고 경로로만 연결합니다. 더블클릭하면 바로 연결.</span><button id="bwConnect" class="btn btn-primary" type="button" disabled>파일을 선택하세요</button></div>
+  </dialog>
 
   <div id="dropOverlay" class="drop-overlay" aria-hidden="true"><div><span data-icon="upload"></span><b>놓아서 업로드</b><span>CSV · TSV · Parquet</span></div></div>
   <div id="toasts" class="toasts" aria-live="polite"></div>
