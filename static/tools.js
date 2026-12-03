@@ -22,6 +22,7 @@ function renderDrawer() {
   if (!drawer.kind) return;                       // 렌더 중에 대상이 사라져 닫힌 경우
   const body = $('#drawerBody'), top = body.scrollTop;
   $('#drawerTitle').textContent = out.title; body.innerHTML = out.html; body.scrollTop = top;
+  if (out.after) out.after(body);
 }
 function refreshDrawer(kind, id) {
   if (drawer.kind !== kind) return;
@@ -277,6 +278,9 @@ DRAWERS.marker = (dsId) => {
 
   const an = analyzeSync(ds), isT = ds.x_type === 'datetime', tm = (x) => (isT ? fmtX(x, 'datetime').slice(5) : fmtX(x, 'n'));
   const lastIdx = (() => { const used = m.rows.map((r, i) => (r.use && r.j >= 0 ? i : -1)).filter((i) => i >= 0); return used.length ? used.reduce((a, b) => (m.rows[a].m.x > m.rows[b].m.x ? a : b)) : -1; })();
+  const groups = new Map();
+  m.rows.forEach((r) => { const g = groups.get(r.m.label) || { n: 0, on: 0, ok: 0 }; g.n++; if (r.j >= 0) g.ok++; if (r.use && r.j >= 0) g.on++; groups.set(r.m.label, g); });
+  h += `<div class="mklabels" role="group" aria-label="시간 맞춤에 쓸 마커 이름"><span class="meta">시간 맞춤에 쓸 마커 이름 (이름별로 한 번에 켜고 끔)</span>${[...groups].slice(0, 60).map(([label, g]) => `<label class="chip-check" title="${esc(label)} · ${g.n}개 중 ${g.on}개 사용 (기준에 대응 ${g.ok}개)"><input type="checkbox" class="mkl-use" data-label="${esc(label)}" ${g.on === g.ok && g.ok > 0 ? 'checked' : ''} ${g.ok === 0 ? 'disabled' : ''} data-part="${g.on > 0 && g.on < g.ok ? 1 : 0}" />${esc(label)}<small>${g.n}</small></label>`).join('')}</div>`;
   h += `<div class="mkhead"><span>사용</span><span>대상 마커</span><span>기준 마커</span><span>다음 구간</span></div><div class="mkrows">` + m.rows.map((r, i) => `
     <div class="mkrow${r.use ? '' : ' off'}" data-i="${i}">
       <input type="checkbox" class="mkr-use" ${r.use ? 'checked' : ''} ${r.j < 0 ? 'disabled' : ''} aria-label="${esc(r.m.label)} 사용" />
@@ -288,7 +292,7 @@ DRAWERS.marker = (dsId) => {
   h += `<div class="mksum" aria-live="polite">${an.err ? `<p class="err">${esc(an.err)}</p>` : ''}${an.lines.map((l) => `<p class="${l.warn ? 'warn' : ''}">${esc(l.text)}</p>`).join('')}</div>
     <div class="row"><button type="button" class="btn btn-primary" data-act="mk-apply" ${an.err || !an.anchors.length ? 'disabled' : ''}>적용</button>
     <button type="button" class="btn" data-act="mk-clear" ${state.sync[dsId] ? '' : 'disabled'}>정렬 해제</button></div>`;
-  return { title, html: h };
+  return { title, html: h, after: (body) => $$('.mkl-use[data-part="1"]', body).forEach((el) => { el.indeterminate = true; }) };
 };
 
 function afterMarkerChange(dsId, { resetRange = false } = {}) {
@@ -310,6 +314,7 @@ DH.marker = {
       } else if (t.id === 'mkRef') {
         m.refId = t.value; m.rList = m.refId ? await loadMarkerList(m.refId) : []; if (m.refId) buildMarkerRows(); renderDrawer();
       } else {
+        if (t.classList.contains('mkl-use')) { m.rows.forEach((r) => { if (r.m.label === t.dataset.label && r.j >= 0) r.use = t.checked; }); renderDrawer(); return; }
         const row = t.closest('.mkrow'); if (!row) return;
         const r = m.rows[+row.dataset.i];
         if (t.classList.contains('mkr-use')) r.use = t.checked;

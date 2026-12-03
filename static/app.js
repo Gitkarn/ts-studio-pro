@@ -496,7 +496,11 @@ function initDatasetList() {
       try {
         await api(`/api/datasets/${xs.dataset.ds}/xaxis`, { method: 'PATCH', headers: JSON_H, body: JSON.stringify({ x_col: xs.value }) });
         state.charts.forEach((c) => { c.xMin = c.xMax = null; });
+        // 시간 맞춤 앵커는 이전 X 컬럼의 값이라 X축이 바뀌면 의미가 없다: 이 데이터셋과 이를 기준으로 쓰는 데이터셋의 정렬을 해제
+        const hit = Object.keys(state.sync).filter((id) => id === xs.dataset.ds || state.sync[id].ref === xs.dataset.ds);
+        hit.forEach((id) => { delete state.sync[id]; persistMarkers(id); });   // 저장소를 먼저 비워야 refreshDatasets의 hydrateByPath가 되살리지 않는다
         await refreshDatasets(); renderActiveTab();
+        if (hit.length) toast('X축이 바뀌어 마커 시간 맞춤을 해제했습니다. 새 X축 기준으로 다시 맞춰 주세요.');
       } catch (err) { toast(err.message, 'error'); await refreshDatasets(); }
     }
   });
@@ -708,6 +712,7 @@ function renderChips(c) {
   if (!c.chips) return;
   const entries = Object.entries(c.series);
   c.chips.dataset.n = entries.length;
+  c.chips.toggleAttribute('data-many', entries.length > 3);   // 시리즈가 많으면 칩 대신 '시리즈 N개' 한 개로 요약
   const anyMarker = entries.some(([, s]) => state.markerCol[s.dataset_id] && !state.hiddenDs.has(s.dataset_id));
   const mkBtn = $('.chart-mk', c.el); if (mkBtn) { mkBtn.hidden = !anyMarker; mkBtn.setAttribute('aria-pressed', String(c.mk)); }
   c.chips.innerHTML = (entries.length ? `<button type="button" class="chips-sum" data-act="edit" title="시리즈 편집">시리즈 ${entries.length}개</button>` : '') + entries.map(([key, s]) => {
@@ -877,7 +882,7 @@ const chartHeight = () => store.get('chartH', DEF_H);
 function plotBase() {
   const axis = { gridcolor: css('--grid'), zerolinecolor: css('--grid'), linecolor: css('--border-strong'), tickfont: { color: css('--text-2') }, title: { font: { color: css('--text-2') } } };
   return {
-    paper_bgcolor: 'rgba(0,0,0,0)', plot_bgcolor: css('--plot-bg'),
+    paper_bgcolor: css('--surface'), plot_bgcolor: css('--plot-bg'),      // 투명이면 내보낸 PNG가 흰 배경에서 글자가 안 보인다
     font: { color: css('--text-2'), size: 12, family: getComputedStyle(document.body).fontFamily },
     hoverlabel: { bgcolor: css('--field'), bordercolor: css('--border-strong'), font: { color: css('--text') } },
     modebar: { bgcolor: 'transparent', color: css('--text-3'), activecolor: css('--accent') },

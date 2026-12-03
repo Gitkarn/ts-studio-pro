@@ -379,8 +379,8 @@ body.grid-busy { user-select: none; }
 .chip-s .tag { margin-left: 2px; padding: 1px 5px; font-size: 10px; }
 .chips-sum { display: none; flex: none; align-items: center; height: 24px; padding: 0 10px; border: 1px solid var(--border-strong); border-radius: 999px; background: var(--field); color: var(--text-2); font-size: 12px; cursor: pointer; }
 .chips-sum:hover { color: var(--text); border-color: var(--text-3); }
-.chips[data-n="4"] .chip-s, .chips[data-n="5"] .chip-s, .chips[data-n="6"] .chip-s, .chips[data-n="7"] .chip-s, .chips[data-n="8"] .chip-s { display: none; }
-.chips[data-n="4"] .chips-sum, .chips[data-n="5"] .chips-sum, .chips[data-n="6"] .chips-sum, .chips[data-n="7"] .chips-sum, .chips[data-n="8"] .chips-sum { display: inline-flex; }
+.chips[data-many] .chip-s { display: none; }
+.chips[data-many] .chips-sum { display: inline-flex; }
 @container (max-width: 640px) {
   .chips .chip-s { display: none; }
   .chips .chips-sum { display: inline-flex; }
@@ -478,3 +478,9 @@ kbd { font: 600 11px/1 var(--mono); padding: 3px 6px; border-radius: 4px; border
 @media (max-width: 860px) { .drawer { width: 100vw; } }
 .srs-h .link-btn { flex: none; white-space: nowrap; }
 .srs-h .icon-btn { flex: none; }
+
+.mklabels { display: flex; flex-wrap: wrap; gap: 4px 6px; margin: 4px 0 10px; max-height: 96px; overflow-y: auto; }
+.mklabels .meta { width: 100%; }
+.chip-check { display: inline-flex; align-items: center; gap: 5px; padding: 2px 9px 2px 6px; border: 1px solid var(--border-strong); border-radius: 999px; background: var(--field); color: var(--text-2); font-size: 12px; cursor: pointer; }
+.chip-check:hover { border-color: var(--accent); color: var(--text); }
+.chip-check small { color: var(--text-3); }
