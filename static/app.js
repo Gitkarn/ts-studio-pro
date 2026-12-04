@@ -227,9 +227,6 @@ function initSidebar() {
   };
   const toggle = () => { collapsed = !collapsed; store.set('sbCollapsed', collapsed); apply(); };
   btn.addEventListener('click', toggle);
-  document.addEventListener('keydown', (e) => {
-    if (e.key === '[' && !e.ctrlKey && !e.metaKey && !e.altKey && !/^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement?.tagName)) toggle();
-  });
   sidebarApi.open = () => { if (collapsed) toggle(); };
 
   resizer.addEventListener('pointerdown', (e) => {
@@ -623,11 +620,11 @@ const panelHTML = (c) => `
       <input class="chart-title" value="${esc(c.title)}" maxlength="40" aria-label="차트 이름" spellcheck="false" />
       <div class="chips" aria-label="이 차트의 시리즈"></div>
       <button type="button" class="btn add-series" title="이 차트를 대상으로 지정하고 왼쪽 필터로 이동">${icon('plus')}시리즈</button>
-      <button type="button" class="icon-btn chart-mk" aria-pressed="true" hidden title="마커 수직선 표시/숨김 (M)" aria-label="마커 수직선 표시/숨김">${icon('flag')}</button>
-      <button type="button" class="icon-btn chart-edit" title="시리즈 편집 · 이동/배율 · 기준선 (E)" aria-label="시리즈·기준선 편집">${icon('sliders')}</button>
+      <button type="button" class="icon-btn chart-mk" aria-pressed="true" hidden title="마커 수직선 표시/숨김" aria-label="마커 수직선 표시/숨김">${icon('flag')}</button>
+      <button type="button" class="icon-btn chart-edit" title="시리즈 편집 · 이동/배율 · 기준선" aria-label="시리즈·기준선 편집">${icon('sliders')}</button>
       <button type="button" class="icon-btn chart-csv" title="현재 구간을 CSV로 내보내기" aria-label="CSV 내보내기">${icon('download')}</button>
       <button type="button" class="icon-btn chart-reset" title="이 차트 전체 구간 보기" aria-label="이 차트 전체 구간 보기">${icon('reset')}</button>
-      <button type="button" class="icon-btn chart-dup" title="차트 복제 (D)" aria-label="차트 복제">${icon('copy')}</button>
+      <button type="button" class="icon-btn chart-dup" title="차트 복제" aria-label="차트 복제">${icon('copy')}</button>
       <button type="button" class="icon-btn chart-del" title="차트 삭제 (Ctrl+Z로 되돌리기)" aria-label="차트 삭제">${icon('x')}</button>
     </div>
     <div class="busy-bar" aria-hidden="true"></div>
@@ -673,7 +670,7 @@ function removeChart(id, { undoable = true } = {}) {
   pruneColors();
   if (state.activeId === id) { state.activeId = null; setActive(state.charts[0].id); }
   renderTargetSelect(); updateChartButtons(); syncAllRows(); refreshActiveUI(); renderStatsTable(); saveDash();
-  if (undoable) toast(`“${c.title}” 차트를 삭제했습니다.`, 'info', 8000, { label: '되돌리기', fn: undoRemove });
+  if (undoable) toast(`“${c.title}” 차트를 삭제했습니다.`, 'info', 15000, { label: '되돌리기', fn: undoRemove });
 }
 function undoRemove() {
   const snap = state.undo.pop(); if (!snap) { toast('되돌릴 삭제가 없습니다.'); return; }

@@ -445,7 +445,7 @@ body.grid-busy { user-select: none; }
 .mk-found { margin: 6px 0 0; overflow-wrap: anywhere; }
 .drawer-b .row { margin-top: 10px; }
 
-/* 파생 컬럼 · 북마크 · 단축키 */
+/* 파생 컬럼 · 북마크 */
 .dvlist, .bmlist { list-style: none; margin: 0 0 8px; padding: 0; display: grid; gap: 4px; }
 .dvlist li, .bmlist li { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 4px 4px 10px; border: 1px solid var(--border); border-radius: 6px; min-width: 0; }
 .dvlist li span { min-width: 0; overflow-wrap: anywhere; }
@@ -453,9 +453,6 @@ body.grid-busy { user-select: none; }
 .bm-go { flex: 1; min-width: 0; display: grid; text-align: left; background: none; border: 0; padding: 2px 0; cursor: pointer; }
 .bm-go:hover b { color: var(--accent); }
 .bm-go small { color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.keys { display: grid; grid-template-columns: max-content 1fr; gap: 6px 14px; margin: 0; align-items: center; }
-.keys dt, .keys dd { margin: 0; }
-kbd { font: 600 11px/1 var(--mono); padding: 3px 6px; border-radius: 4px; border: 1px solid var(--border-strong); border-bottom-width: 2px; background: var(--field); color: var(--text); }
 
 /* 파일 탐색 대화상자 */
 .dlg { width: min(640px, calc(100vw - 32px)); max-height: min(640px, calc(100vh - 48px)); padding: 0; border: 1px solid var(--border-strong); border-radius: 12px; background: var(--surface); color: var(--text); box-shadow: 0 24px 60px rgb(0 0 0 / 0.5); }

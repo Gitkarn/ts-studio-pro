@@ -1,8 +1,8 @@
 'use strict';
 
 /* ============================================================================
- * 도구 모음 (app.js 다음에 로드): 오른쪽 서랍 · 파일 탐색기 · 레이아웃 저장 · 단축키
- *   서랍 종류: chart(시리즈 편집·이동/배율 + 기준선·음영) · marker(마커·시간 맞춤) · derived(파생 컬럼) · range(구간·북마크) · help
+ * 도구 모음 (app.js 다음에 로드): 오른쪽 서랍 · 파일 탐색기 · 레이아웃 저장 
+ *   서랍 종류: chart(시리즈 편집·이동/배율 + 기준선·음영) · marker(마커·시간 맞춤) · derived(파생 컬럼) · range(구간·북마크)
  * ========================================================================== */
 const drawer = { kind: null, arg: null };
 const DRAWERS = {};       // kind -> (arg) => { title, html }
@@ -435,15 +435,6 @@ DH.range = {
   },
 };
 
-/* ─────────────── 단축키 안내 서랍 ─────────────── */
-const SHORTCUTS = [
-  ['N', '차트 추가'], ['D', '대상 차트 복제'], ['E', '대상 차트 편집 서랍'], ['M', '대상 차트의 마커 수직선 켜고 끄기'], ['R', '전체 구간 보기'],
-  [', .', '이전 / 다음 차트 선택'], ['1 – 9', 'n번째 차트 선택'], ['/', '컬럼 필터로 이동'], ['T', '시간 구간 · 북마크'], ['[', '사이드바 접기/펴기'],
-  ['Ctrl+Z', '삭제한 차트 되돌리기'], ['Esc', '서랍 닫기'], ['?', '이 안내'],
-  ['손잡이(⋮⋮) + 방향키', '차트 이동 (Shift와 함께: 크기 조절)'],
-];
-DRAWERS.help = () => ({ title: '키보드 단축키', html: `<p class="note">입력 칸에 커서가 있을 때는 동작하지 않습니다.</p><dl class="keys">${SHORTCUTS.map(([k, t]) => `<dt><kbd>${esc(k)}</kbd></dt><dd>${esc(t)}</dd>`).join('')}</dl>` });
-
 /* ─────────────── 파일 탐색기 (경로만 연결, 복사 없음) ─────────────── */
 const bw = { path: '', parent: null, entries: [], sel: new Set() };
 async function browseTo(p) {
@@ -517,38 +508,14 @@ async function importLayout(file) {
   } catch (e) { toast(e.message, 'error'); }
 }
 
-/* ─────────────── 단축키 ─────────────── */
-const typing = (el) => !!el && (/^(INPUT|SELECT|TEXTAREA)$/.test(el.tagName) || el.isContentEditable);
-function initShortcuts() {
-  document.addEventListener('keydown', (e) => {
-    if ($('#dlgBrowse').open) return;
-    if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'z') { if (!typing(e.target)) { e.preventDefault(); undoRemove(); } return; }
-    if (e.key === 'Escape' && drawer.kind && !typing(e.target)) { closeDrawer(); return; }
-    if (e.ctrlKey || e.metaKey || e.altKey || typing(e.target)) return;
-    const c = activeChart(), k = e.key, idx = state.charts.indexOf(c);
-    const go = (i) => { const t = state.charts[(i + state.charts.length) % state.charts.length]; if (t) { setActive(t.id); t.card.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); } };
-    if (k === 'n' || k === 'N') { e.preventDefault(); $('#btnAddChart').click(); }
-    else if ((k === 'd' || k === 'D') && c) { e.preventDefault(); duplicateChart(c.id); }
-    else if ((k === 'e' || k === 'E') && c) { e.preventDefault(); drawer.kind === 'chart' ? closeDrawer() : openDrawer('chart', { id: c.id, tab: 'series' }); }
-    else if ((k === 'm' || k === 'M') && c) { e.preventDefault(); const b = $('.chart-mk', c.el); if (b && !b.hidden) b.click(); else toast('이 차트에는 마커가 없습니다. 데이터셋의 “마커 · 시간 맞춤”에서 마커 컬럼을 고르세요.'); }
-    else if (k === 'r' || k === 'R') { e.preventDefault(); resetZoom(state.charts); }
-    else if (k === 't' || k === 'T') { e.preventDefault(); drawer.kind === 'range' ? closeDrawer() : openDrawer('range'); }
-    else if (k === ',') go(idx - 1); else if (k === '.') go(idx + 1);
-    else if (/^[1-9]$/.test(k) && state.charts[+k - 1]) go(+k - 1);
-    else if (k === '/') { e.preventDefault(); sidebarApi.open(); sidebarApi.openSection('datasets'); $('#globalFilter').focus(); }
-    else if (k === '?') { e.preventDefault(); drawer.kind === 'help' ? closeDrawer() : openDrawer('help'); }
-  });
-}
-
 /* ─────────────── 시작 ─────────────── */
 function initTools() {
   const body = $('#drawerBody');
   $('#drawerClose').addEventListener('click', closeDrawer);
   ['input', 'change', 'click'].forEach((ev) => body.addEventListener(ev, (e) => { const h = DH[drawer.kind]; if (h && h[ev]) h[ev](e); }));
   $('#btnRange').addEventListener('click', () => (drawer.kind === 'range' ? closeDrawer() : openDrawer('range')));
-  $('#btnHelp').addEventListener('click', () => (drawer.kind === 'help' ? closeDrawer() : openDrawer('help')));
   $('#btnExport').addEventListener('click', exportLayout);
   $('#btnImport').addEventListener('click', () => $('#fileImport').click());
   $('#fileImport').addEventListener('change', (e) => { const f = e.target.files[0]; e.target.value = ''; if (f) importLayout(f); });
-  initBrowse(); initShortcuts();
+  initBrowse();
 }
