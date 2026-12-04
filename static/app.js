@@ -348,6 +348,7 @@ function dsCardHTML(ds) {
       <ul class="cols" data-ds="${esc(ds.id)}">
         ${ds.numeric_cols.length ? ds.numeric_cols.map((c) => colRowHTML(ds, c)).join('') : '<li class="ds-empty">그릴 수 있는 숫자 컬럼이 없습니다.</li>'}
       </ul>
+      <p class="ds-nomatch note" hidden>일치하는 컬럼이 없습니다. 필터를 지우면 다시 나타납니다.</p>
     </div>
   </article>`;
 }
@@ -421,8 +422,10 @@ function applyFilters() {
       total++; if (ok) { vis++; shown++; }
     });
     const active = !!(g || l);
-    card.classList.toggle('no-match', active && vis === 0);
-    const open = active ? vis > 0 : !state.collapsedDs.has(id);
+    // 이 카드의 자체 필터 입력창이 카드와 함께 사라지면 지울 방법이 없다: 자체 필터가 있으면 카드를 그대로 열어 둔다.
+    card.classList.toggle('no-match', active && vis === 0 && !l);
+    $('.ds-nomatch', card).hidden = !(l && vis === 0);
+    const open = active ? vis > 0 || !!l : !state.collapsedDs.has(id);
     $('.ds-body', card).hidden = !open;
     $('.ds-toggle', card).setAttribute('aria-expanded', String(open));
   });
@@ -504,6 +507,10 @@ function initDatasetList() {
   list.addEventListener('input', (e) => {
     const f = e.target.closest('.col-filter'); if (!f) return;
     state.colFilter[f.dataset.ds] = f.value; applyFilters();
+  });
+  list.addEventListener('keydown', (e) => {      // 자체 필터 입력창에서 Esc: 지우기 (전체 필터와 동일)
+    const f = e.target.closest('.col-filter');
+    if (f && e.key === 'Escape' && f.value) { f.value = ''; state.colFilter[f.dataset.ds] = ''; applyFilters(); }
   });
   list.addEventListener('click', async (e) => {
     const tool = e.target.closest('.ds-tool');
