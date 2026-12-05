@@ -384,6 +384,12 @@ function refreshActiveUI() {
   state.charts.forEach((c) => Object.values(c.series).forEach((s) => { if (isShown(s)) keys.add(keyOf(s.dataset_id, s.column)); }));
   $('#activeCount').textContent = keys.size;
   $('#activeChip').classList.toggle('on', keys.size > 0);
+  const byFile = new Map(), seen = new Set();      // 툴팁: 활성 시리즈를 파일별로 묶어 보여 준다
+  state.charts.forEach((c) => Object.values(c.series).forEach((x) => {
+    const k = keyOf(x.dataset_id, x.column); if (!isShown(x) || seen.has(k)) return; seen.add(k);
+    const n = dsById(x.dataset_id)?.name || x.dataset_id; byFile.set(n, [...(byFile.get(n) || []), x.column]);
+  }));
+  $('#activeChip').title = byFile.size ? '활성 파일 · 시리즈\n' + [...byFile].map(([n, cols]) => `• ${n} (${cols.length}개): ${cols.join(', ')}`).join('\n') : '차트에 표시 중인 시리즈가 없습니다';
   const ac = activeChart();
   $('#btnClearSel').disabled = !ac || !Object.keys(ac.series).length;
   $$('.ds', $('#datasetList')).forEach((card) => {
