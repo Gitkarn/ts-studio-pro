@@ -30,7 +30,9 @@ const ICONS = {
   x: '<path d="M6 6l12 12M18 6 6 18"/>',
   theme: '<circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor"/>',
   upload: '<path d="M12 16V4m0 0L8 8m4-4 4 4"/><path d="M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/>',
-  reset: '<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/>',
+  reset: '<circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4.2-4.2M8.5 11h5"/>',                 // 확대 해제(전체 구간)
+  expand: '<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/>',
+  shrink: '<path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"/>',
   check: '<path d="m5 12 5 5L20 7"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
   eye: '<path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>',
@@ -630,9 +632,10 @@ const panelHTML = (c) => `
       <button type="button" class="icon-btn chart-mk" aria-pressed="true" hidden title="마커 수직선 표시/숨김" aria-label="마커 수직선 표시/숨김">${icon('flag')}</button>
       <button type="button" class="icon-btn chart-edit" title="시리즈 편집 · 이동/배율 · 기준선" aria-label="시리즈·기준선 편집">${icon('sliders')}</button>
       <button type="button" class="icon-btn chart-csv" title="현재 구간을 CSV로 내보내기" aria-label="CSV 내보내기">${icon('download')}</button>
-      <button type="button" class="icon-btn chart-reset" title="이 차트 전체 구간 보기" aria-label="이 차트 전체 구간 보기">${icon('reset')}</button>
+      <button type="button" class="icon-btn chart-reset" title="이 차트 확대 해제 (전체 구간 보기)" aria-label="이 차트 전체 구간 보기">${icon('reset')}</button>
+      <button type="button" class="icon-btn chart-full" title="이 차트를 전체 화면으로 보기" aria-label="전체 화면">${icon('expand')}</button>
       <button type="button" class="icon-btn chart-dup" title="차트 복제" aria-label="차트 복제">${icon('copy')}</button>
-      <button type="button" class="icon-btn chart-del" title="차트 삭제 (Ctrl+Z로 되돌리기)" aria-label="차트 삭제">${icon('x')}</button>
+      <button type="button" class="icon-btn chart-del" title="차트 삭제 (삭제 직후 되돌리기 가능)" aria-label="차트 삭제">${icon('x')}</button>
     </div>
     <div class="busy-bar" aria-hidden="true"></div>
     <div class="chart-body"><div class="plot"></div><div class="empty" hidden></div></div>
@@ -838,6 +841,17 @@ function initDashboard() {
     } else if (e.target.closest('.chart-dup')) duplicateChart(c.id);
     else if (e.target.closest('.chart-del')) removeChart(c.id);
     else if (e.target.closest('.chart-reset')) resetZoom(linked(c));
+    else if (e.target.closest('.chart-full')) {
+      if (document.fullscreenElement === c.card) document.exitFullscreen();
+      else if (c.card.requestFullscreen) c.card.requestFullscreen().catch(() => toast('이 브라우저에서는 전체 화면을 열 수 없습니다.', 'error'));
+      else toast('이 브라우저에서는 전체 화면을 지원하지 않습니다.', 'error');
+    }
+  });
+  document.addEventListener('fullscreenchange', () => {      // 전체 화면 종료는 브라우저가 Esc로 처리: 버튼 모양만 맞춘다
+    state.charts.forEach((c) => {
+      const on = document.fullscreenElement === c.card, b = $('.chart-full', c.card);
+      b.innerHTML = icon(on ? 'shrink' : 'expand'); b.title = on ? '전체 화면 닫기' : '이 차트를 전체 화면으로 보기'; b.setAttribute('aria-label', b.title);
+    });
   });
   root.addEventListener('input', (e) => {
     const t = e.target.closest('.chart-title'); if (!t) return;
