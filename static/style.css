@@ -483,6 +483,8 @@ body.grid-busy { user-select: none; }
 .chip-check small { color: var(--text-3); }
 
 /* v0.4.2: 상단 도구 막대 고정 · 차트 전체 화면 */
-.dash-bar { position: sticky; top: -16px; z-index: 120; margin: -16px -16px 0; padding: 12px 16px; background: var(--bg); border-bottom: 1px solid var(--border); }
+.dash-bar { position: sticky; top: -16px; z-index: 20; margin: -16px -16px 0; padding: 12px 16px; background: var(--bg); border-bottom: 1px solid var(--border); }
 .chart-card { isolation: isolate; }
+/* 레이어 순서: 차트 격자(크기 조절 손잡이 z 100+ 포함) < 고정 막대 20 < 상단바·메뉴 30 < 모바일 사이드바 40 < 서랍 60 < 토스트 200 */
+.grid-stack { z-index: 0; }
 .chart-card:fullscreen { height: 100vh; width: 100vw; border-radius: 0; border: 0; box-shadow: none; background: var(--surface); }
