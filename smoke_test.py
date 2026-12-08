@@ -71,8 +71,10 @@ check(call("GET", "/api/info")["version"].count(".") == 2, "버전 정보")
 c_all = call("POST", "/api/query/correlation", {"series": [{"dataset_id": a["id"], "column": "temp_c"}, {"dataset_id": a["id"], "column": "power_w"}]})["matrix"][0][1]
 c_rng = call("POST", "/api/query/correlation", {"series": [{"dataset_id": a["id"], "column": "temp_c"}, {"dataset_id": a["id"], "column": "power_w"}], "x_min": lo, "x_max": hi})["matrix"][0][1]
 check(c_all != c_rng, f"상관관계가 구간을 반영 (전체 {c_all} vs 구간 {c_rng})")
-d2 = upload("up.tsv", (tmp / "t.tsv").read_bytes())["datasets"][0]
-check(d2["name"] != d["name"] and d2["row_count"] == 60, f"같은 이름 업로드 -> {d2['name']}")
+check(upload("up.tsv", (tmp / "t.tsv").read_bytes())["datasets"][0]["id"] == d["id"], "같은 내용 재업로드는 기존 파일·데이터셋 재사용")
+d2 = upload("up.tsv", (tmp / "t.tsv").read_bytes() + b"2026-01-01 00:01:00\t60\tx\n")["datasets"][0]
+check(d2["name"] != d["name"] and d2["row_count"] == 61, f"같은 이름·다른 내용 업로드 -> {d2['name']} (덮어쓰지 않음)")
+check(call("POST", "/api/datasets/register-path", {"path": str(tmp / "t.csv")})["dataset"]["id"].count("_") == 2, "같은 경로 재연결은 기존 데이터셋 재사용, id에 실행 토큰 포함")
 
 # 6. v0.4: 마커 + 시간 맞춤(warp) + 이동/배율
 def workload_csv(path, start_day, marks, n=40):
@@ -134,4 +136,27 @@ check({e["name"] for e in fs["entries"]} >= {"wa.csv", "wb.csv", "t.csv", "t.tsv
 conv = call("POST", f"/api/datasets/{wa['id']}/to-parquet")
 check(conv["replaced"] == wa["id"] and conv["dataset"]["format"] == "PARQUET" and "val2" in conv["dataset"]["columns"] and conv["dataset"]["row_count"] == 40, "CSV -> Parquet 변환(파생 컬럼 유지)")
 check(all(d["id"] != wa["id"] for d in call("GET", "/api/datasets")["datasets"]), "원본 CSV 데이터셋은 목록에서 교체됨")
+
+# 9. v0.4.5: nan/inf, 날짜·시각 분리 컬럼, 계산 불가 상관, 외부 출처 차단
+(tmp / "nan.csv").write_text("ts,v,w\n" + "".join(f"2026-01-01 00:{i // 60:02d}:{i % 60:02d},{'nan' if i == 7 else 'inf' if i == 9 else i},{i % 5}\n" for i in range(200)))
+nd = call("POST", "/api/datasets/register-path", {"path": str(tmp / "nan.csv")})["dataset"]
+ns = [{"dataset_id": nd["id"], "column": "v"}, {"dataset_id": nd["id"], "column": "w"}]
+check(call("POST", "/api/query/timeseries", {"series": ns})["series"][0]["total_points"] == 198, "nan/inf 행은 빈 값으로 제외 (시계열)")
+check(len(call("POST", "/api/query/distribution", {"series": ns})["distributions"]) == 2, "nan/inf 분포")
+check(len(call("POST", "/api/query/fft", {"series": ns})["spectra"]) == 2, "nan/inf FFT")
+check(call("POST", "/api/query/correlation", {"series": [ns[0], {**ns[0], "xshift": 1e12}]})["matrix"][0][1] is None, "겹치는 구간이 없으면 상관 None")
+(tmp / "split.csv").write_text("date,time,val\n" + "".join(f"2026-01-01,{i // 3600:02d}:{i // 60 % 60:02d}:{i % 60:02d},{i}\n" for i in range(5000)))
+sd = call("POST", "/api/datasets/register-path", {"path": str(tmp / "split.csv")})["dataset"]
+r = call("POST", "/api/query/timeseries", {"series": [{"dataset_id": sd["id"], "column": "val"}], "max_buckets": 100})["series"][0]
+check(r["returned_points"] <= 400, f"X 값이 하나뿐이어도 전부 보내지 않음 (x_col={sd['x_col']}, {r['returned_points']}pts)")
+call("PATCH", f"/api/datasets/{sd['id']}/xaxis", {"x_col": "time"})
+r = call("POST", "/api/query/timeseries", {"series": [{"dataset_id": sd["id"], "column": "val"}]})["series"][0]
+check(r["total_points"] == 5000 and r["x"][0] == 0, "TIME 컬럼을 X로 사용")
+(tmp / "num.csv").write_text("time,v\n" + "".join(f"{i * 0.5},{i}\n" for i in range(100)))
+check(call("POST", "/api/datasets/register-path", {"path": str(tmp / "num.csv")})["dataset"]["x_col"] == "time", "숫자 time 컬럼을 X로 자동 선택")
+for hdr in ({"Host": "attacker.example"}, {"Origin": "http://attacker.example"}):
+    try:
+        call("POST", "/api/datasets/sample?rows=1000", headers=hdr); check(False, f"외부 요청 차단 {hdr}")
+    except urllib.error.HTTPError as e:
+        check(e.code == 403, f"외부 요청 차단 {hdr} -> 403")
 print("ALL PASS")

@@ -1,3 +1,4 @@
+import filecmp
 import glob
 import math
 import uuid
@@ -8,11 +9,12 @@ import shutil
 import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional
+from urllib.parse import urlsplit
 
 import duckdb
 import numpy as np
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from starlette.background import BackgroundTask
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -29,19 +31,29 @@ STATIC_DIR.mkdir(parents=True, exist_ok=True)
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 TEMP_DIR.mkdir(parents=True, exist_ok=True)
 
-APP_VERSION = "0.4.4"
+APP_VERSION = "0.4.5"
 app = FastAPI(title="TS Studio Pro — High-Performance Time-Series Engine", version=APP_VERSION)
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+LOCAL_HOSTS = {"127.0.0.1", "localhost"}
+
+
+@app.middleware("http")
+async def local_only(request, call_next):
+    """DNS 리바인딩과 다른 사이트에서 보낸 요청을 막는다: Host와 (있으면) Origin이 이 PC여야 한다."""
+    origin = request.headers.get("origin")
+    if request.url.hostname not in LOCAL_HOSTS or (origin and urlsplit(origin).hostname not in LOCAL_HOSTS):
+        return JSONResponse({"detail": "이 PC(127.0.0.1/localhost)에서 연 페이지의 요청만 받습니다."}, status_code=403)
+    return await call_next(request)
 
 # DuckDB persistent in-memory connection with Out-of-Core spill support
 con = duckdb.connect(database=":memory:")
 con.execute(f"SET temp_directory='{str(TEMP_DIR).replace(chr(92), '/')}'")
-con.execute("SET memory_limit='6GB'")  # Adjust according to your machine RAM
 con.execute(f"SET threads={max(2, os.cpu_count() or 4)}")
 
 # Registry of loaded datasets (metadata only — data remains on disk!)
 DATASETS: Dict[str, Dict[str, Any]] = {}
 DATASET_COUNTER = 0
+RUN_ID = uuid.uuid4().hex[:6]   # 서버를 다시 켜도 예전 탭의 id가 다른 파일을 가리키지 않게 한다
 INTERNAL: Dict[str, Dict[str, Any]] = {}   # 데이터셋별 비공개 상태: reader_sql, 파생 컬럼 SQL, 캐시
 
 NUMERIC_TYPE_PREFIXES = (
@@ -50,6 +62,7 @@ NUMERIC_TYPE_PREFIXES = (
     "FLOAT", "DOUBLE", "DECIMAL", "REAL", "INT"
 )
 TIME_TYPE_PREFIXES = ("TIMESTAMP", "DATE", "TIME")
+NUMERIC_TIME_NAMES = {"time", "timestamp", "elapsed", "t", "time_s", "time_ms", "seconds", "sec"}
 TIME_NAME_REGEX = re.compile(r"(time|date|ts|timestamp|datetime|created|epoch|dt|일시|시간|날짜)", re.I)
 
 
@@ -88,10 +101,17 @@ def get_x_expression(ds: Dict[str, Any]) -> str:
     col_q = q_ident(x_col)
     if x_type == "datetime":
         raw_dtype = ds["raw_types"].get(x_col, "").upper()
+        if raw_dtype.startswith("TIME") and not raw_dtype.startswith("TIMESTAMP"):
+            return f"epoch_ms(DATE '1970-01-01' + {col_q})"   # TIME은 TIMESTAMP로 바로 바뀌지 않는다
         if any(raw_dtype.startswith(p) for p in TIME_TYPE_PREFIXES):
             return f"epoch_ms(CAST({col_q} AS TIMESTAMP))"
         return f"epoch_ms(TRY_CAST({col_q} AS TIMESTAMP))"
-    return f"TRY_CAST({col_q} AS DOUBLE)"
+    return finite_double(col_q)
+
+
+def finite_double(expr: str) -> str:
+    """nan/inf는 JSON으로 보낼 수 없고 통계를 깨뜨리므로 빈 값으로 본다."""
+    return f"(CASE WHEN isfinite(TRY_CAST({expr} AS DOUBLE)) THEN TRY_CAST({expr} AS DOUBLE) END)"
 
 
 def build_views(ds: Dict[str, Any]) -> None:
@@ -118,7 +138,7 @@ def describe_into(ds: Dict[str, Any]) -> Optional[str]:
     raw_types: Dict[str, str] = {}
     numeric_cols: List[str] = []
     best_time_col: Optional[str] = None
-    best_score = -1
+    best_score = 0
 
     for col_name, col_dtype, *_ in con.cursor().execute(f"DESCRIBE {view}").fetchall():
         columns.append(col_name)
@@ -136,10 +156,14 @@ def describe_into(ds: Dict[str, Any]) -> Optional[str]:
         col_types[col_name] = ctype
         if ctype == "numeric":
             numeric_cols.append(col_name)
+        # X 후보 점수: 시간 이름(+2), 날짜만/시각만이 아닌 시각(+2), 숫자는 이름이 정확히 시간일 때만(1)
         if ctype == "datetime":
-            score = 2 if TIME_NAME_REGEX.search(col_name) else 1
-            if score > best_score:
-                best_score, best_time_col = score, col_name
+            up = col_dtype.upper()
+            score = 1 + (2 if TIME_NAME_REGEX.search(col_name) else 0) + (0 if up.startswith(("DATE", "TIME")) and not up.startswith("TIMESTAMP") else 2)
+        else:
+            score = 1 if ctype == "numeric" and col_name.lower() in NUMERIC_TIME_NAMES else 0
+        if score > best_score:
+            best_score, best_time_col = score, col_name
 
     ds.update(columns=columns, col_types=col_types, raw_types=raw_types, numeric_cols=numeric_cols)
     return best_time_col
@@ -147,9 +171,21 @@ def describe_into(ds: Dict[str, Any]) -> Optional[str]:
 
 def register_dataset_view(display_name: str, file_path: str, fmt: str) -> Dict[str, Any]:
     global DATASET_COUNTER
-    DATASET_COUNTER += 1
-    ds_id = f"ds_{DATASET_COUNTER}"
     norm_path = normalize_duckdb_path(file_path)
+    for ds in DATASETS.values():
+        if ds["path"] == norm_path:   # 이미 연결된 파일은 새로 만들지 않고, 파일이 바뀌었을 수 있으니 스키마·행 수만 다시 읽는다
+            try:
+                describe_into(ds)
+                if ds["x_col"] not in ds["columns"] + ["__index__"]:
+                    ds["x_col"], ds["x_type"] = "__index__", "index"
+                build_views(ds)
+                ds["row_count"] = int(con.cursor().execute(f"SELECT COUNT(*) FROM v_{ds['id']}").fetchone()[0])
+                INTERNAL[ds["id"]]["minx"] = {}
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=f"파일이 바뀌어 다시 읽을 수 없습니다. 연결 해제 후 다시 연결해 주세요 ({display_name}): {exc}")
+            return ds
+    DATASET_COUNTER += 1
+    ds_id = f"ds_{RUN_ID}_{DATASET_COUNTER}"
 
     if fmt == "PARQUET":
         reader_sql = f"read_parquet({q_str(norm_path)}, union_by_name=true)"
@@ -167,7 +203,7 @@ def register_dataset_view(display_name: str, file_path: str, fmt: str) -> Dict[s
         raise HTTPException(status_code=400, detail=f"파일 등록 실패 ({display_name}): {exc}")
 
     ds_meta["x_col"] = best_time_col or "__index__"
-    ds_meta["x_type"] = "datetime" if best_time_col else "index"
+    ds_meta["x_type"] = ds_meta["col_types"][best_time_col] if best_time_col else "index"
     build_views(ds_meta)   # X가 인덱스면 행 번호 뷰를 이때 만든다
     DATASETS[ds_id] = ds_meta
     return ds_meta
@@ -257,7 +293,7 @@ class XForm:
         return f"({self.pivot!r} + ({w} - {self.pivot!r}) * {self.xs!r} + {self.xsh!r})"
 
     def y_sql(self, column: str) -> str:
-        y = f"TRY_CAST({q_ident(column)} AS DOUBLE)"
+        y = finite_double(q_ident(column))
         return y if self.y_identity else f"({y} * {self.ys!r} + {self.yo!r})"
 
     def range_parts(self, xr: str, x_min: Optional[float], x_max: Optional[float]) -> List[str]:
@@ -399,7 +435,7 @@ def register_local_path(req: LocalPathRequest):
 
 
 @app.post("/api/datasets/upload")
-async def upload_files(files: List[UploadFile] = File(...)):
+def upload_files(files: List[UploadFile] = File(...)):
     registered = []
     for up in files:
         fname = Path(up.filename or "uploaded.csv").name
@@ -411,17 +447,52 @@ async def upload_files(files: List[UploadFile] = File(...)):
         else:
             raise HTTPException(status_code=400, detail=f"지원하지 않는 확장자: {fname}")
 
-        dest = UPLOAD_DIR / fname
-        n = 1
-        while dest.exists():  # 같은 이름이 이미 연결돼 있을 수 있어 덮어쓰지 않음
+        part = UPLOAD_DIR / f".{uuid.uuid4().hex}.part"
+        try:
+            with part.open("wb") as buffer:
+                shutil.copyfileobj(up.file, buffer)
+        except Exception:
+            part.unlink(missing_ok=True)
+            raise
+        dest, n = UPLOAD_DIR / fname, 1
+        while dest.exists():  # 내용이 같으면 그 파일을 다시 쓰고, 다르면 덮어쓰지 않고 새 이름으로
+            if filecmp.cmp(part, dest, shallow=False):
+                break
             dest = UPLOAD_DIR / f"{Path(fname).stem}_{n}{Path(fname).suffix}"
             n += 1
-        with dest.open("wb") as buffer:
-            shutil.copyfileobj(up.file, buffer)
+        if dest.exists():
+            part.unlink()
+        else:
+            part.rename(dest)
 
         meta = register_dataset_view(dest.name, str(dest), fmt)
         registered.append(meta)
     return {"datasets": registered}
+
+
+def write_sample(dest: Path, rows: int, seed: int, wave, period: float, p: tuple, t: tuple, lat: tuple, spikes: tuple, lat_spikes: bool) -> None:
+    """합성 텔레메트리 Parquet: p/t/lat = (기준값, 진폭 또는 기울기, 잡음 …)."""
+    rng = np.random.default_rng(seed)
+    idx = np.arange(rows, dtype=np.float64)
+    ts_ms = (1_796_000_000_000 + (idx * 1000)).astype(np.int64)   # 1초 간격
+    c1 = wave(2 * np.pi * idx / period)
+    c2 = np.sin(2 * np.pi * idx / 600.0)
+    power = p[0] + p[1] * c1 + p[2] * c2 + rng.normal(0, p[3], rows)
+    temp = t[0] + t[1] * (power - p[0]) + rng.normal(0, t[2], rows)
+    latency = np.maximum(lat[0], lat[1] + lat[2] * np.abs(c1) + rng.normal(0, lat[3], rows))
+    spike_idx = rng.choice(rows, size=max(spikes[0], rows // spikes[1]), replace=False)   # 드문 이상치
+    temp[spike_idx] += rng.uniform(t[3], t[4], size=len(spike_idx))
+    if lat_spikes:
+        latency[spike_idx] += rng.uniform(30.0, 65.0, size=len(spike_idx))
+    con.cursor().execute(
+        f"""
+        COPY (
+            SELECT epoch_ms(ts) AS timestamp, ROUND(tc, 3) AS temp_c, ROUND(pw, 3) AS power_w, ROUND(lt, 3) AS latency_ms
+            FROM (SELECT unnest($1) AS ts, unnest($2) AS tc, unnest($3) AS pw, unnest($4) AS lt)
+        ) TO {q_str(normalize_duckdb_path(str(dest)))} (FORMAT PARQUET, COMPRESSION ZSTD)
+        """,
+        [ts_ms.tolist(), temp.tolist(), power.tolist(), latency.tolist()],
+    )
 
 
 @app.post("/api/datasets/sample")
@@ -429,78 +500,10 @@ def generate_large_sample(rows: int = Query(default=200_000, ge=1000, le=2_000_0
     """Generates two realistic high-row-count Parquet files locally to demonstrate speed."""
     sample_a = UPLOAD_DIR / f"sample_telemetry_A_{rows}.parquet"
     sample_b = UPLOAD_DIR / f"sample_telemetry_B_{rows}.parquet"
-
     if not sample_a.exists():
-        rng = np.random.default_rng(42)
-        idx = np.arange(rows, dtype=np.float64)
-        # 1-second interval timestamps in ms
-        ts_ms = (1_796_000_000_000 + (idx * 1000)).astype(np.int64)
-        c1 = np.sin(2 * np.pi * idx / 3600.0)
-        c2 = np.sin(2 * np.pi * idx / 600.0)
-
-        power_a = 45.0 + 12.0 * c1 + 4.5 * c2 + rng.normal(0, 1.5, rows)
-        temp_a = 55.0 + 0.45 * (power_a - 45.0) + rng.normal(0, 0.8, rows)
-        latency_a = np.maximum(2.0, 12.0 + 3.0 * np.abs(c1) + rng.normal(0, 1.0, rows))
-
-        # Inject sparse realistic anomalies
-        spike_idx = rng.choice(rows, size=max(10, rows // 20000), replace=False)
-        temp_a[spike_idx] += rng.uniform(14.0, 24.0, size=len(spike_idx))
-        latency_a[spike_idx] += rng.uniform(30.0, 65.0, size=len(spike_idx))
-
-        con.cursor().execute(
-            f"""
-            COPY (
-                SELECT
-                    epoch_ms(ts_ms) AS timestamp,
-                    ROUND(temp_a, 3) AS temp_c,
-                    ROUND(power_a, 3) AS power_w,
-                    ROUND(latency_a, 3) AS latency_ms
-                FROM (
-                    SELECT
-                        unnest($1) AS ts_ms,
-                        unnest($2) AS temp_a,
-                        unnest($3) AS power_a,
-                        unnest($4) AS latency_a
-                )
-            ) TO {q_str(normalize_duckdb_path(str(sample_a)))} (FORMAT PARQUET, COMPRESSION ZSTD)
-            """,
-            [ts_ms.tolist(), temp_a.tolist(), power_a.tolist(), latency_a.tolist()],
-        )
-
+        write_sample(sample_a, rows, 42, np.sin, 3600.0, (45.0, 12.0, 4.5, 1.5), (55.0, 0.45, 0.8, 14.0, 24.0), (2.0, 12.0, 3.0, 1.0), (10, 20000), True)
     if not sample_b.exists():
-        rng = np.random.default_rng(99)
-        idx = np.arange(rows, dtype=np.float64)
-        ts_ms = (1_796_000_000_000 + (idx * 1000)).astype(np.int64)
-        c1 = np.cos(2 * np.pi * idx / 2700.0)
-        c2 = np.sin(2 * np.pi * idx / 600.0)
-
-        power_b = 36.0 + 9.0 * c1 + 3.2 * c2 + rng.normal(0, 1.1, rows)
-        temp_b = 48.0 + 0.40 * (power_b - 36.0) + rng.normal(0, 0.7, rows)
-        latency_b = np.maximum(1.5, 9.0 + 2.2 * np.abs(c1) + rng.normal(0, 0.8, rows))
-
-        spike_idx = rng.choice(rows, size=max(8, rows // 25000), replace=False)
-        temp_b[spike_idx] += rng.uniform(12.0, 20.0, size=len(spike_idx))
-
-        con.cursor().execute(
-            f"""
-            COPY (
-                SELECT
-                    epoch_ms(ts_ms) AS timestamp,
-                    ROUND(temp_b, 3) AS temp_c,
-                    ROUND(power_b, 3) AS power_w,
-                    ROUND(latency_b, 3) AS latency_ms
-                FROM (
-                    SELECT
-                        unnest($1) AS ts_ms,
-                        unnest($2) AS temp_b,
-                        unnest($3) AS power_b,
-                        unnest($4) AS latency_b
-                )
-            ) TO {q_str(normalize_duckdb_path(str(sample_b)))} (FORMAT PARQUET, COMPRESSION ZSTD)
-            """,
-            [ts_ms.tolist(), temp_b.tolist(), power_b.tolist(), latency_b.tolist()],
-        )
-
+        write_sample(sample_b, rows, 99, np.cos, 2700.0, (36.0, 9.0, 3.2, 1.1), (48.0, 0.40, 0.7, 12.0, 20.0), (1.5, 9.0, 2.2, 0.8), (8, 25000), False)
     ds_a = register_dataset_view(sample_a.name, str(sample_a), "PARQUET")
     ds_b = register_dataset_view(sample_b.name, str(sample_b), "PARQUET")
     return {"datasets": [ds_a, ds_b]}
@@ -636,6 +639,7 @@ def query_timeseries(req: TimeSeriesQueryRequest):
                 FROM {view}
                 WHERE {where_sql}
                 ORDER BY xv
+                LIMIT {threshold_pts}
                 """
             ).fetchall()
             xs = [float(r[0]) for r in rows_data]
@@ -850,10 +854,10 @@ def query_distribution(req: MultiSeriesRequest):
 # ==============================================================================
 @app.post("/api/query/correlation")
 def query_correlation(req: MultiSeriesRequest):
-    specs = [s for s in req.series if s.dataset_id in DATASETS]
+    specs = [s for s in req.series if s.dataset_id in DATASETS and s.column in DATASETS[s.dataset_id]["columns"]]
     n = len(specs)
     labels = [f"{DATASETS[s.dataset_id]['name']} · {s.column}" for s in specs]
-    matrix = [[1.0 if i == j else 0.0 for j in range(n)] for i in range(n)]
+    matrix: List[List[Optional[float]]] = [[1.0 if i == j else None for j in range(n)] for i in range(n)]
 
     for i in range(n):
         for j in range(i + 1, n):
@@ -884,7 +888,7 @@ def query_correlation(req: MultiSeriesRequest):
                     """
                 ).fetchone()[0]
 
-            r_clean = round(float(r_val), 4) if r_val is not None and math.isfinite(r_val) else 0.0
+            r_clean = round(float(r_val), 4) if r_val is not None and math.isfinite(r_val) else None   # 겹치는 구간이 없거나 값이 일정함
             matrix[i][j] = r_clean
             matrix[j][i] = r_clean
 
@@ -955,7 +959,7 @@ def query_fft(req: FFTRequest):
 
         # Pick friendly frequency unit
         if not is_time:
-            scale, unit = 1.0, "cycles/sample"
+            scale, unit = 1.0, "cycles/sample" if ds["x_type"] == "index" else f"1/{ds['x_col']}"
         elif dt_sec < 1.0:
             scale, unit = 1.0, "Hz"
         elif dt_sec < 3600.0:
@@ -1073,7 +1077,7 @@ def compile_formula(expr: str, columns: List[str]) -> str:
                     raise HTTPException(status_code=400, detail=f"허용되지 않는 함수: {ident}")
                 out.append(ident.upper())
             elif name in columns:
-                out.append(f"TRY_CAST({q_ident(name)} AS DOUBLE)")
+                out.append(finite_double(q_ident(name)))
             else:
                 raise HTTPException(status_code=400, detail=f"알 수 없는 컬럼: {name}")
     if not out:
@@ -1096,7 +1100,7 @@ def derived_sql(ds: Dict[str, Any], req: DerivedRequest) -> str:
     def need(c: Optional[str]) -> str:
         if not c or c not in cols:
             raise HTTPException(status_code=400, detail=f"컬럼을 선택해 주세요: {c}")
-        return f"TRY_CAST({q_ident(c)} AS DOUBLE)"
+        return finite_double(q_ident(c))
 
     # shortcut: 창 함수는 쿼리마다 전체 정렬이 필요하다 — 아주 큰 파일에서는 느리다. 필요하면 Parquet 파생 파일로 저장.
     order = "" if ds["x_col"] == "__index__" else f"ORDER BY {get_x_expression(ds)}"
@@ -1182,11 +1186,13 @@ def export_csv(req: TimeSeriesQueryRequest):
     if not selects:
         raise HTTPException(status_code=400, detail="내보낼 시리즈가 없습니다.")
     dest = TEMP_DIR / f"export_{uuid.uuid4().hex}.csv"
-    con.cursor().execute(
-        f"COPY (SELECT dataset, series, x, value FROM ({' UNION ALL '.join(selects)}) ORDER BY dataset, series, xs LIMIT 5000000) "
+    limit = 5_000_000
+    written = con.cursor().execute(
+        f"COPY (SELECT dataset, series, x, value FROM ({' UNION ALL '.join(selects)}) ORDER BY dataset, series, xs LIMIT {limit}) "
         f"TO {q_str(normalize_duckdb_path(str(dest)))} (HEADER, DELIMITER ',')"
-    )
-    return FileResponse(str(dest), media_type="text/csv", filename="ts_export.csv", background=BackgroundTask(os.remove, str(dest)))
+    ).fetchone()[0]
+    return FileResponse(str(dest), media_type="text/csv", filename="ts_export.csv", background=BackgroundTask(os.remove, str(dest)),
+                        headers={"X-Truncated": str(limit)} if written >= limit else None)
 
 
 DATA_EXTS = {".parquet", ".pq", ".csv", ".tsv", ".tab", ".txt"}

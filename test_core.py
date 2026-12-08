@@ -45,7 +45,8 @@ except Exception:
     pass
 
 # 수식 컴파일러: 허용된 것만 통과
-assert A.compile_formula('a * 2 + ABS("b c")', ["a", "b c"]) == '(TRY_CAST("a" AS DOUBLE) * 2 + ABS ( TRY_CAST("b c" AS DOUBLE) ))'
+fa, fbc = A.finite_double('"a"'), A.finite_double('"b c"')
+assert A.compile_formula('a * 2 + ABS("b c")', ["a", "b c"]) == f"({fa} * 2 + ABS ( {fbc} ))"
 for bad in ("a; DROP VIEW x", "read_csv('/etc/passwd')", "a + zz", "(select 1)"):
     try:
         A.compile_formula(bad, ["a"]); raise SystemExit(f"거부되어야 함: {bad}")

@@ -52,4 +52,4 @@ python smoke_test.py    # 서버가 떠 있는 상태에서 API 전체
 
 - 서버는 `127.0.0.1`에만 바인딩됩니다. 로컬 파일을 읽는 앱이므로 외부 노출(`0.0.0.0`)은 하지 마세요.
 - 프론트엔드는 외부 CDN 없이 동작합니다 (Plotly, GridStack은 `static/vendor/`에 포함). 인터넷 연결이 필요 없습니다.
-- 메모리 한도는 `app.py`의 `SET memory_limit='6GB'`에서 조정합니다.
+- DuckDB 메모리 한도는 기본값(RAM의 80%)을 씁니다. 줄이려면 `app.py`에 `con.execute("SET memory_limit='4GB'")`를 추가하세요.

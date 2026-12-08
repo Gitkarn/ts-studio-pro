@@ -13,6 +13,7 @@ function openDrawer(kind, arg) {
   drawer.kind = kind; drawer.arg = arg;
   if (DRAWER_INIT[kind]) DRAWER_INIT[kind](arg);
   $('#drawer').hidden = false; renderDrawer();
+  if (!$('#drawer').contains(document.activeElement)) $('#drawerClose').focus({ preventScroll: true });   // Esc로 닫을 수 있게
   const f = $('#drawerBody .focus'); if (f) f.scrollIntoView({ block: 'nearest' });
 }
 function closeDrawer() { drawer.kind = null; drawer.arg = null; $('#drawer').hidden = true; }
@@ -512,6 +513,7 @@ async function importLayout(file) {
 function initTools() {
   const body = $('#drawerBody');
   $('#drawerClose').addEventListener('click', closeDrawer);
+  $('#drawer').addEventListener('keydown', (e) => { if (e.key === 'Escape' && !e.defaultPrevented) { closeDrawer(); e.stopPropagation(); } });   // 서랍 안에서만 동작(전역 단축키 아님)
   ['input', 'change', 'click'].forEach((ev) => body.addEventListener(ev, (e) => { const h = DH[drawer.kind]; if (h && h[ev]) h[ev](e); }));
   $('#btnRange').addEventListener('click', () => (drawer.kind === 'range' ? closeDrawer() : openDrawer('range')));
   $('#btnExport').addEventListener('click', exportLayout);

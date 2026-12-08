@@ -45,8 +45,6 @@ const ICONS = {
   folder: '<path d="M3 7a1 1 0 0 1 1-1h5l2 2h8a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z"/>',
   fx: '<path d="M9 4c-2 0-3 1-3 3v10c0 2-1 3-3 3M5 11h5m3 0 6 7m0-7-6 7"/>',
   clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
-  help: '<circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.7.4-1 1-1 1.7M12 17h.01"/>',
-  undo: '<path d="M9 14 4 9l5-5"/><path d="M4 9h10a6 6 0 0 1 0 12h-3"/>',
 };
 const icon = (n) => `<svg class="i" viewBox="0 0 24 24" aria-hidden="true">${ICONS[n]}</svg>`;
 
@@ -66,7 +64,6 @@ const state = {
   previewPage: 1, previewDs: null,
   markerCol: {},           // dsId -> 마커(주석) 컬럼
   sync: {},                // dsId -> { ref: dsId, anchors:[{src,dst,keep,label}] }  마커 기준 시간 맞춤
-  undo: [],                // 삭제한 차트 (되돌리기)
 };
 const defaultOpts = () => ({ norm: 'raw', smooth: 'none', smoothWin: 15, anom: false, anomMethod: 'zscore', anomThresh: 3, buckets: 1000 });
 
@@ -78,6 +75,8 @@ const dsById = (id) => state.datasets.find((d) => d.id === id);
 const chartById = (id) => state.charts.find((c) => c.id === id);
 const activeChart = () => chartById(state.activeId);
 const colorIdx = (key) => state.colors[key] ?? 0;
+const xKind = (dsId) => (dsById(dsId)?.x_type === 'datetime' ? 'datetime' : 'other');   // 날짜 축과 숫자 축은 한 차트에 섞을 수 없다
+const xMismatch = (c, dsId) => Object.values(c.series).some((s) => dsById(s.dataset_id) && xKind(s.dataset_id) !== xKind(dsId));
 const isShown = (s) => !!dsById(s.dataset_id) && !state.hiddenDs.has(s.dataset_id);
 function specOf(s) {
   const o = { dataset_id: s.dataset_id, column: s.column };
@@ -468,6 +467,7 @@ function setDatasetVisible(dsId, vis, render = true) {
 function setSeries(dsId, col, on) {
   let c = activeChart(); if (!c) c = addChart({});
   const key = keyOf(dsId, col);
+  if (on && xMismatch(c, dsId)) { syncRow(key); toast(`“${c.title}”의 X축(날짜/숫자) 종류가 달라 넣지 않았습니다. 새 차트에 넣어 주세요.`, 'error'); return; }
   if (on) { c.series[key] = c.series[key] || { dataset_id: dsId, column: col, yAxis: 'y1' }; ensureColor(key); }
   else delete c.series[key];
   pruneColors(); renderChips(c); syncRow(key); refreshActiveUI(); saveDash();
@@ -477,17 +477,19 @@ function setSeries(dsId, col, on) {
 
 function bulkSet(rows, on) {
   const c = activeChart(); if (!c || !rows.length) return;
-  let n = 0, capped = false; const revealed = new Set();
+  let n = 0, capped = false, mixed = 0; const revealed = new Set();
   rows.forEach(({ dsId, col }) => {
     const key = keyOf(dsId, col);
     if (on) {
       if (c.series[key]) return;
+      if (xMismatch(c, dsId)) { mixed++; return; }
       if (n >= BULK_MAX) { capped = true; return; }
       c.series[key] = { dataset_id: dsId, column: col, yAxis: 'y1' }; ensureColor(key);
       if (state.hiddenDs.has(dsId)) revealed.add(dsId);
       n++;
     } else if (c.series[key]) { delete c.series[key]; n++; }
   });
+  if (mixed) { syncAllRows(); toast(`X축(날짜/숫자) 종류가 달라 ${mixed}개는 넣지 않았습니다. 새 차트에 넣어 주세요.`, 'error'); }
   if (!n) return;
   pruneColors(); renderChips(c); syncAllRows(); refreshActiveUI(); scheduleRender([c.id]); saveDash();
   revealed.forEach((id) => setDatasetVisible(id, true));
@@ -551,6 +553,7 @@ function initDatasetList() {
       try {
         await api(`/api/datasets/${del.dataset.id}`, { method: 'DELETE' });
         state.collapsedDs.delete(del.dataset.id);
+        state.charts.forEach((c) => Object.entries(c.series).forEach(([k, s]) => { if (s.dataset_id === del.dataset.id) delete c.series[k]; }));
         await refreshDatasets(); renderActiveTab();
         toast(`연결 해제: ${name}`);
       } catch (err) { toast(err.message, 'error'); }
@@ -611,15 +614,22 @@ function hydrateByPath() {
 
 async function refreshDatasets() {
   const { datasets } = await api('/api/datasets');
+  const oldPath = Object.fromEntries(state.datasets.map((d) => [d.id, d.path]));
   state.datasets = await replayDerived(datasets);
   const ids = new Set(state.datasets.map((d) => d.id));
+  // 데이터셋이 사라진 시리즈(서버 재시작)는 경로와 함께 보관해 파일이 다시 연결되면 되살린다. 컬럼만 사라졌으면(파생 컬럼 삭제) 지운다.
+  state.charts.forEach((c) => {
+    Object.entries(c.series).forEach(([k, s]) => {
+      const ds = dsById(s.dataset_id);
+      if (ds && ds.columns.includes(s.column)) return;
+      delete c.series[k];
+      if (!ds && oldPath[s.dataset_id]) { const { dataset_id, ...cfg } = s; c.orphans.push({ ...cfg, path: oldPath[s.dataset_id] }); }
+    });
+  });
   state.hiddenDs.forEach((id) => { if (!ids.has(id)) state.hiddenDs.delete(id); });
   Object.keys(state.markerCol).forEach((id) => { if (!ids.has(id)) delete state.markerCol[id]; });
   Object.keys(state.sync).forEach((id) => { if (!ids.has(id) || !ids.has(state.sync[id].ref)) delete state.sync[id]; });
   hydrateByPath();
-  state.charts.forEach((c) => {
-    Object.entries(c.series).forEach(([k, s]) => { if (!ids.has(s.dataset_id)) delete c.series[k]; });
-  });
   pruneColors();
   state.charts.forEach(renderChips);
   renderDatasets();
@@ -674,11 +684,8 @@ function addChart({ title, series, pos, activate = true, opts, hlines, spans, mk
 function removeChart(id, { undoable = true } = {}) {
   if (state.charts.length <= 1) return;
   const c = chartById(id); if (!c) return;
-  if (undoable) {
-    const n = c.el.gridstackNode || {};
-    state.undo.push({ title: c.title, series: JSON.parse(JSON.stringify(c.series)), opts: { ...c.opts }, hlines: [...c.hlines], spans: [...c.spans], mk: c.mk, orphans: [...c.orphans], pos: { x: n.x, y: n.y, w: n.w, h: n.h } });
-    if (state.undo.length > 8) state.undo.shift();
-  }
+  const n = c.el.gridstackNode || {};
+  const snap = { title: c.title, series: JSON.parse(JSON.stringify(c.series)), opts: { ...c.opts }, hlines: [...c.hlines], spans: [...c.spans], mk: c.mk, orphans: [...c.orphans], pos: { x: n.x, y: n.y, w: n.w, h: n.h } };
   inflight['explorer:' + id]?.abort();
   plotRO.unobserve(c.plot); Plotly.purge(c.plot);
   grid.removeWidget(c.el);
@@ -686,10 +693,11 @@ function removeChart(id, { undoable = true } = {}) {
   pruneColors();
   if (state.activeId === id) { state.activeId = null; setActive(state.charts[0].id); }
   renderTargetSelect(); updateChartButtons(); syncAllRows(); refreshActiveUI(); renderStatsTable(); saveDash();
-  if (undoable) toast(`“${c.title}” 차트를 삭제했습니다.`, 'info', 15000, { label: '되돌리기', fn: undoRemove });
+  if (undoable) toast(`“${c.title}” 차트를 삭제했습니다.`, 'info', 15000, { label: '되돌리기', fn: () => undoRemove(snap) });
 }
-function undoRemove() {
-  const snap = state.undo.pop(); if (!snap) { toast('되돌릴 삭제가 없습니다.'); return; }
+function undoRemove(snap) {
+  if (snap.done) { toast('이미 되돌린 차트입니다.'); return; }
+  snap.done = true;
   const c = addChart({ ...snap, pos: snap.pos });
   scheduleRender([c.id]); toast(`“${c.title}” 차트를 되돌렸습니다.`, 'success');
 }
@@ -916,14 +924,17 @@ function plotBase() {
 }
 const PLOT_CFG = { responsive: true, displaylogo: false, scrollZoom: true, modeBarButtonsToRemove: ['select2d', 'lasso2d'], toImageButtonOptions: { filename: 'ts-studio-chart', scale: 2 } };
 
-function showEmpty(el, kind) {
+function showEmpty(el, kind, c) {
+  const files = c ? [...new Set(c.orphans.map((o) => o.path.split(/[\\/]/).pop()))] : [];
   const msg = {
+    orphans: { h: `연결이 끊긴 파일 ${files.length}개`, p: `서버가 다시 시작되어 ${esc(files.slice(0, 4).join(', '))}${files.length > 4 ? ' 외' : ''}의 시리즈가 보관 중입니다. 같은 경로로 다시 연결하면 차트가 그대로 돌아옵니다.`, act: ['reconnect', '다시 연결'] },
     nodata: { h: '먼저 데이터를 연결하세요', p: '왼쪽에서 파일 경로를 연결하거나 CSV · TSV · Parquet 파일을 끌어다 놓으면 됩니다. 바로 둘러보려면 샘플 데이터를 불러오세요.', btn: true },
     noseries: { h: '이 차트에 시리즈가 없습니다', p: '왼쪽 데이터셋에서 컬럼을 체크하면 대상 차트에 추가됩니다. 단위가 다른 컬럼은 Y2 버튼으로 오른쪽 축에 배치할 수 있어요.' },
     allhidden: { h: '표시 중인 시리즈가 없습니다', p: '이 차트의 시리즈가 속한 데이터셋의 “표시”가 꺼져 있습니다. 왼쪽에서 “표시”를 켜면 나타납니다.' },
     need2: { h: '시리즈를 2개 이상 선택하세요', p: '상관관계는 대상 차트의 시리즈끼리 비교합니다. 왼쪽에서 컬럼을 하나 더 체크해 주세요.' },
   }[kind];
-  el.innerHTML = `<h4>${msg.h}</h4><p>${msg.p}</p>${msg.btn ? '<div class="row"><button type="button" class="btn btn-primary" data-act="sample">샘플 데이터 불러오기</button></div>' : ''}`;
+  const act = msg.act || (msg.btn && ['sample', '샘플 데이터 불러오기']);
+  el.innerHTML = `<h4>${msg.h}</h4><p>${msg.p}</p>${act ? `<div class="row"><button type="button" class="btn btn-primary" data-act="${act[0]}">${act[1]}</button></div>` : ''}`;
   el.hidden = false;
 }
 function toggleEmpty(plot, empty, need = 1) {
@@ -932,7 +943,15 @@ function toggleEmpty(plot, empty, need = 1) {
   if (kind) { Plotly.purge(plot); plot.hidden = true; showEmpty(empty, kind); return true; }
   empty.hidden = true; plot.hidden = false; return false;
 }
-document.addEventListener('click', (e) => { if (e.target.closest('[data-act="sample"]')) loadSample(); });
+document.addEventListener('click', (e) => { if (e.target.closest('[data-act="sample"]')) loadSample(); else if (e.target.closest('[data-act="reconnect"]')) reconnectOrphans(); });
+// 보관 중인 시리즈의 파일을 저장된 경로로 한 번에 다시 연결한다.
+async function reconnectOrphans() {
+  const paths = [...new Set(state.charts.flatMap((c) => c.orphans.map((o) => o.path)))], failed = [];
+  for (const path of paths) { try { await post('/api/datasets/register-path', { path }); } catch { failed.push(path); } }
+  await refreshDatasets(); renderActiveTab(); saveDash();
+  if (failed.length) toast(`다시 연결하지 못한 파일 ${failed.length}개 (옮겨졌거나 삭제됨): ${failed.join(', ')}`, 'error', 15000);
+  else toast(`${paths.length}개 파일을 다시 연결했습니다.`, 'success');
+}
 
 /* ─────────────── 탭 1: 시계열 탐색기 (차트 여러 개) ─────────────── */
 const renderExplorer = () => renderCharts(null);
@@ -947,7 +966,7 @@ async function renderChart(c) {
   const specs = chartSpecs(c);
   if (!specs.length) {
     Plotly.purge(c.plot); c.plot.hidden = true; c._marks = [];
-    showEmpty(c.empty, !state.datasets.length ? 'nodata' : Object.keys(c.series).length ? 'allhidden' : 'noseries');
+    showEmpty(c.empty, c.orphans.length && !Object.keys(c.series).length ? 'orphans' : !state.datasets.length ? 'nodata' : Object.keys(c.series).length ? 'allhidden' : 'noseries', c);
     c.statRows = []; c.foot.textContent = ''; c.fullSpan = null; setBusy(c.card, false); renderStatsTable(); return;
   }
   c.empty.hidden = true; c.plot.hidden = false;
@@ -968,6 +987,11 @@ async function renderChart(c) {
   if (c.id === state.activeId) state.lastAnomalies = data.top_anomalies || [];
 
   const isDt = data.series.length ? data.series[0].x_type === 'datetime' : false;
+  const nAll = data.series.length;   // X축을 바꿔 날짜/숫자 축이 섞였으면 첫 시리즈와 같은 종류만 그린다
+  data.series = data.series.filter((s) => (s.x_type === 'datetime') === isDt);
+  const skipped = nAll - data.series.length;
+  // WebGL 화면은 브라우저당 16개 정도라 차트가 많으면 오래된 차트가 지워진다. M4로 점이 적으니 보통은 SVG로 그린다.
+  const kind = data.series.reduce((n, s) => n + s.returned_points, 0) > 30000 ? 'scattergl' : 'scatter';
   c.xType = isDt ? 'datetime' : 'other'; c._isDt = isDt;
   const toX = (arr, type) => (type === 'datetime' ? arr.map(toPlotlyX) : arr);
   const toXv = (v) => (isDt ? toPlotlyX(v) : v);
@@ -981,9 +1005,9 @@ async function renderChart(c) {
     origin += s.total_points; drawn += s.returned_points; anomalies += s.anomaly_total || 0;
     if (s.x.length) { lo = Math.min(lo, s.x[0]); hi = Math.max(hi, s.x[s.x.length - 1]); }
     if (s.markers) s.markers.x.forEach((x, i) => marks.push({ x, label: s.markers.label[i] }));
-    traces.push({ type: 'scattergl', mode: 'lines', name: `${s.dataset_name} · ${s.column}${y2 ? '  [Y2]' : ''}`, x: toX(s.x, s.x_type), y: s.y, yaxis: y2 ? 'y2' : 'y', line: { color, width: (cfg && cfg.width) || 1.6 } });
+    traces.push({ type: kind, mode: 'lines', name: `${s.dataset_name} · ${s.column}${y2 ? '  [Y2]' : ''}`, x: toX(s.x, s.x_type), y: s.y, yaxis: y2 ? 'y2' : 'y', line: { color, width: (cfg && cfg.width) || 1.6 } });
     if (s.anomalies_x && s.anomalies_x.length) {
-      traces.push({ type: 'scattergl', mode: 'markers', name: `${s.column} 이상치 (${s.anomaly_total})`, x: toX(s.anomalies_x, s.x_type), y: s.anomalies_y, yaxis: y2 ? 'y2' : 'y', marker: { color: css('--danger'), size: 9, symbol: 'circle-open', line: { width: 2, color: css('--danger') } } });
+      traces.push({ type: kind, mode: 'markers', name: `${s.column} 이상치 (${s.anomaly_total})`, x: toX(s.anomalies_x, s.x_type), y: s.anomalies_y, yaxis: y2 ? 'y2' : 'y', marker: { color: css('--danger'), size: 9, symbol: 'circle-open', line: { width: 2, color: css('--danger') } } });
     }
   });
   if (c.xMin === null && Number.isFinite(hi - lo)) c.fullSpan = hi - lo;
@@ -1033,7 +1057,7 @@ async function renderChart(c) {
   bindZoom(c); bindMarkerTip(c);
 
   const rangeTxt = rangeSet ? `${fmtX(c.xMin, isDt ? 'datetime' : 'n')} ~ ${fmtX(c.xMax, isDt ? 'datetime' : 'n')}` : '전체 구간';
-  c.foot.textContent = `${rangeTxt} · 원본 ${origin.toLocaleString()} → 표시 ${drawn.toLocaleString()} 포인트${anomalies ? ` · 이상치 ${anomalies.toLocaleString()}` : ''}${marks.length ? ` · 마커 ${marks.length}` : ''} · ${elapsed}ms`;
+  c.foot.textContent = `${rangeTxt} · 원본 ${origin.toLocaleString()} → 표시 ${drawn.toLocaleString()} 포인트${anomalies ? ` · 이상치 ${anomalies.toLocaleString()}` : ''}${marks.length ? ` · 마커 ${marks.length}` : ''}${skipped ? ` · X축 종류가 달라 ${skipped}개 제외` : ''}${drawn > 1 && lo === hi ? ' · X축 값이 모두 같습니다: 왼쪽 데이터셋의 X축을 다른 컬럼으로 바꾸세요' : ''}${c.orphans.length ? ` · 연결 끊긴 시리즈 ${c.orphans.length}` : ''} · ${elapsed}ms`;
   c.statRows = data.series.filter((s) => s.stats).map((s) => { const key = keyOf(s.dataset_id, s.column); return { label: `${s.dataset_name} · ${s.column}`, color: sColor(key, c.series[key]), st: s.stats }; });
   renderStatsTable();
 }
@@ -1066,6 +1090,8 @@ async function exportCsv(c) {
     const res = await fetch('/api/export/csv', { method: 'POST', headers: JSON_H, body: JSON.stringify({ series: specs, x_min: c.xMin, x_max: c.xMax }) });
     if (!res.ok) { let d = null; try { d = await res.json(); } catch { /* 본문 없음 */ } throw new Error(errText(d) || `내보내기 실패 (${res.status})`); }
     downloadBlob(await res.blob(), `${c.title.replace(/[\\/:*?"<>|]/g, '_')}.csv`);
+    const cut = res.headers.get('X-Truncated');
+    if (cut) { toast(`행이 너무 많아 앞 ${(+cut).toLocaleString()}행만 저장했습니다. 구간을 좁혀 나눠 내보내 주세요.`, 'error', 15000); return; }
     toast(`CSV로 내보냈습니다 (현재 구간의 원본 행, 시간 맞춤·이동·배율 반영): ${c.title}`, 'success');
   } catch (e) { toast(e.message, 'error'); }
 }
@@ -1190,12 +1216,12 @@ async function renderCorrelation() {
   const { labels, matrix } = res, base = plotBase();
   const short = labels.map((l) => (l.length > 34 ? l.slice(0, 16) + '…' + l.slice(-16) : l));
   const annotations = [];
-  matrix.forEach((row, y) => row.forEach((v, x) => annotations.push({ x: short[x], y: short[y], text: v.toFixed(2), showarrow: false, font: { size: 13, color: Math.abs(v) > 0.55 ? '#fff' : '#1b1b1b' } })));
+  matrix.forEach((row, y) => row.forEach((v, x) => annotations.push({ x: short[x], y: short[y], text: v == null ? '–' : v.toFixed(2), showarrow: false, font: { size: 13, color: v == null ? css('--text-3') : Math.abs(v) > 0.55 ? '#fff' : '#1b1b1b' } })));
   const n = labels.length;
   chart.style.height = Math.max(380, n * 64 + 180) + 'px';
   await Plotly.react(chart, [{
     type: 'heatmap', z: matrix, x: short, y: short, zmin: -1, zmax: 1, colorscale: 'RdBu', reversescale: true,
-    hovertemplate: '%{y}<br>↔ %{x}<br>r = %{z:.3f}<extra></extra>',
+    hovertemplate: '%{y}<br>↔ %{x}<br>r = %{z:.3f}<extra></extra>', hoverongaps: false,   // 빈 칸: 겹치는 시간이 없거나 값이 일정해 계산할 수 없음
     colorbar: { thickness: 12, tickfont: { color: css('--text-2') }, outlinewidth: 0 },
   }], {
     paper_bgcolor: base.paper_bgcolor, plot_bgcolor: base.plot_bgcolor, font: base.font, hoverlabel: base.hoverlabel, modebar: base.modebar,
@@ -1335,6 +1361,7 @@ function uploadFiles(files) {
     done();
     let data = null; try { data = JSON.parse(xhr.responseText); } catch { /* 본문 없음 */ }
     if (xhr.status >= 200 && xhr.status < 300) {
+      rememberPaths(data.datasets.map((d) => d.path));
       await refreshDatasets();
       toast(`${data.datasets.length}개 파일을 추가했습니다.`, 'success');
     } else toast(errText(data) || `업로드 실패 (${xhr.status})`, 'error');
