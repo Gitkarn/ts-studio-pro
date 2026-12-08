@@ -117,7 +117,7 @@ def finite_double(expr: str) -> str:
 def build_views(ds: Dict[str, Any]) -> None:
     """reader → 파생 컬럼 층 → (X가 인덱스일 때만) 행 번호. row_number() OVER ()는 전체 파일을 물리화하므로 필요할 때만 만든다."""
     vid, meta, cur = ds["id"], INTERNAL[ds["id"]], con.cursor()
-    cur.execute(f"CREATE OR REPLACE VIEW b_{vid} AS SELECT * FROM {meta['reader_sql']}")
+    cur.execute(f"CREATE OR REPLACE VIEW b_{vid} AS SELECT *{meta.get('combo', '')} FROM {meta['reader_sql']}")
     sql = f"SELECT * FROM b_{vid}"
     for d in meta["derived"]:
         sql = f"SELECT *, {d['sql']} AS {q_ident(d['name'])} FROM ({sql})"
@@ -169,6 +169,17 @@ def describe_into(ds: Dict[str, Any]) -> Optional[str]:
     return best_time_col
 
 
+def date_time_combo(ds: Dict[str, Any]) -> str:
+    """날짜(DATE)와 시각(TIME)이 다른 컬럼이면 둘을 합친 TIMESTAMP 컬럼을 base 뷰에 더한다(로거 CSV에 흔함)."""
+    rt = ds["raw_types"]
+    d = next((c for c in ds["columns"] if rt[c].upper() == "DATE"), None)
+    t = next((c for c in ds["columns"] if rt[c].upper() == "TIME"), None)
+    name = f"{d}_{t}"
+    if not d or not t or name in ds["columns"]:
+        return ""
+    return f", ({q_ident(d)} + {q_ident(t)}) AS {q_ident(name)}"
+
+
 def register_dataset_view(display_name: str, file_path: str, fmt: str) -> Dict[str, Any]:
     global DATASET_COUNTER
     norm_path = normalize_duckdb_path(file_path)
@@ -197,6 +208,11 @@ def register_dataset_view(display_name: str, file_path: str, fmt: str) -> Dict[s
     try:
         build_views(ds_meta)
         best_time_col = describe_into(ds_meta)
+        combo = date_time_combo(ds_meta)
+        if combo:
+            INTERNAL[ds_id]["combo"] = combo
+            build_views(ds_meta)
+            best_time_col = describe_into(ds_meta)
         ds_meta["row_count"] = int(con.cursor().execute(f"SELECT COUNT(*) FROM v_{ds_id}").fetchone()[0])
     except Exception as exc:
         INTERNAL.pop(ds_id, None)
@@ -534,7 +550,12 @@ def delete_dataset(dataset_id: str):
             con.cursor().execute(f"DROP VIEW IF EXISTS {prefix}{dataset_id}")
         except Exception:
             pass
-    return {"deleted": dataset_id}
+    # 업로드·변환으로 이 앱이 만든 사본(data_uploads 안)은 연결 해제와 함께 지운다. 사용자가 경로로 연결한 원본은 건드리지 않는다.
+    p = Path(ds["path"])
+    removed = p.is_file() and p.resolve().parent == UPLOAD_DIR.resolve()
+    if removed:
+        p.unlink()
+    return {"deleted": dataset_id, "file_removed": removed}
 
 
 # ==============================================================================

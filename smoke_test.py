@@ -62,6 +62,7 @@ for f in ("t.csv", "t.tsv"):
     d = call("POST", "/api/datasets/register-path", {"path": str(tmp / f)})["dataset"]
     check(d["columns"] == ["ts", "val", "name"] and d["x_col"] == "ts" and d["row_count"] == 60, f"{f} 경로 등록 (columns={d['columns']}, x_col={d['x_col']})")
 d = upload("up.tsv", (tmp / "t.tsv").read_bytes())["datasets"][0]
+up1 = d
 check(d["columns"] == ["ts", "val", "name"] and d["x_col"] == "ts", "tsv 업로드")
 y = call("POST", "/api/query/timeseries", {"series": [{"dataset_id": d["id"], "column": "val"}]})["series"][0]
 check(y["total_points"] == 60, "tsv 시계열 조회")
@@ -147,8 +148,12 @@ check(len(call("POST", "/api/query/fft", {"series": ns})["spectra"]) == 2, "nan/
 check(call("POST", "/api/query/correlation", {"series": [ns[0], {**ns[0], "xshift": 1e12}]})["matrix"][0][1] is None, "겹치는 구간이 없으면 상관 None")
 (tmp / "split.csv").write_text("date,time,val\n" + "".join(f"2026-01-01,{i // 3600:02d}:{i // 60 % 60:02d}:{i % 60:02d},{i}\n" for i in range(5000)))
 sd = call("POST", "/api/datasets/register-path", {"path": str(tmp / "split.csv")})["dataset"]
+check(sd["x_col"] == "date_time" and sd["x_type"] == "datetime", f"날짜·시각 컬럼을 합쳐 X로 사용 (x_col={sd['x_col']})")
 r = call("POST", "/api/query/timeseries", {"series": [{"dataset_id": sd["id"], "column": "val"}], "max_buckets": 100})["series"][0]
-check(r["returned_points"] <= 400, f"X 값이 하나뿐이어도 전부 보내지 않음 (x_col={sd['x_col']}, {r['returned_points']}pts)")
+check(r["total_points"] == 5000 and r["x"][-1] - r["x"][0] == 4999_000, "합친 X는 초 단위로 증가")
+call("PATCH", f"/api/datasets/{sd['id']}/xaxis", {"x_col": "date"})
+r = call("POST", "/api/query/timeseries", {"series": [{"dataset_id": sd["id"], "column": "val"}], "max_buckets": 100})["series"][0]
+check(r["returned_points"] <= 400, f"X 값이 하나뿐이어도 전부 보내지 않음 ({r['returned_points']}pts)")
 call("PATCH", f"/api/datasets/{sd['id']}/xaxis", {"x_col": "time"})
 r = call("POST", "/api/query/timeseries", {"series": [{"dataset_id": sd["id"], "column": "val"}]})["series"][0]
 check(r["total_points"] == 5000 and r["x"][0] == 0, "TIME 컬럼을 X로 사용")
@@ -159,4 +164,11 @@ for hdr in ({"Host": "attacker.example"}, {"Origin": "http://attacker.example"})
         call("POST", "/api/datasets/sample?rows=1000", headers=hdr); check(False, f"외부 요청 차단 {hdr}")
     except urllib.error.HTTPError as e:
         check(e.code == 403, f"외부 요청 차단 {hdr} -> 403")
+
+# 10. 업로드·변환으로 만든 사본은 연결 해제 때 지운다 (원본 경로 파일은 그대로)
+uploads = Path(__file__).resolve().parent / "data_uploads"
+for ds_ in (up1, d2, conv["dataset"]):
+    name = ds_["name"]
+    check(call("DELETE", f"/api/datasets/{ds_['id']}")["file_removed"] and not (uploads / name).exists(), f"업로드 사본 삭제 {name}")
+check(not call("DELETE", f"/api/datasets/{nd['id']}")["file_removed"] and (tmp / "nan.csv").exists(), "경로로 연결한 원본은 지우지 않음")
 print("ALL PASS")

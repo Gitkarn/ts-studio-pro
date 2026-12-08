@@ -551,11 +551,13 @@ function initDatasetList() {
     if (del) {
       const name = dsById(del.dataset.id)?.name;
       try {
-        await api(`/api/datasets/${del.dataset.id}`, { method: 'DELETE' });
+        const path = dsById(del.dataset.id)?.path;
+        const { file_removed } = await api(`/api/datasets/${del.dataset.id}`, { method: 'DELETE' });
+        if (file_removed) store.set('recent', store.get('recent', []).filter((p) => p !== path));   // 지운 업로드 사본은 최근 목록에서도 뺀다
         state.collapsedDs.delete(del.dataset.id);
         state.charts.forEach((c) => Object.entries(c.series).forEach(([k, s]) => { if (s.dataset_id === del.dataset.id) delete c.series[k]; }));
         await refreshDatasets(); renderActiveTab();
-        toast(`연결 해제: ${name}`);
+        toast(`연결 해제: ${name}${file_removed ? ' (업로드 사본도 삭제)' : ''}`);
       } catch (err) { toast(err.message, 'error'); }
     }
   });
@@ -990,8 +992,9 @@ async function renderChart(c) {
   const nAll = data.series.length;   // X축을 바꿔 날짜/숫자 축이 섞였으면 첫 시리즈와 같은 종류만 그린다
   data.series = data.series.filter((s) => (s.x_type === 'datetime') === isDt);
   const skipped = nAll - data.series.length;
-  // WebGL 화면은 브라우저당 16개 정도라 차트가 많으면 오래된 차트가 지워진다. M4로 점이 적으니 보통은 SVG로 그린다.
-  const kind = data.series.reduce((n, s) => n + s.returned_points, 0) > 30000 ? 'scattergl' : 'scatter';
+  // WebGL 화면은 브라우저당 16개 정도라 차트가 많으면 오래된 차트가 지워진다. 점이 많은 차트 6개까지만 WebGL, 나머지는 SVG.
+  c._gl = data.series.reduce((n, s) => n + s.returned_points, 0) > 30000 && state.charts.filter((t) => t !== c && t._gl).length < 6;
+  const kind = c._gl ? 'scattergl' : 'scatter';
   c.xType = isDt ? 'datetime' : 'other'; c._isDt = isDt;
   const toX = (arr, type) => (type === 'datetime' ? arr.map(toPlotlyX) : arr);
   const toXv = (v) => (isDt ? toPlotlyX(v) : v);
